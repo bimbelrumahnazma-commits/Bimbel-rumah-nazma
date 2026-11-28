@@ -6430,6 +6430,255 @@ def koreksi_nilai_terbit(id_tugas, id_siswa, nilai_baru, catatan, tutor_id):
     return False
 
 
+# ====== CETAK TUGAS ONLINE (PDF / WORD) ======
+_SUP = str.maketrans("0123456789+-=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ")
+_SUB = str.maketrans("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎")
+
+
+def _latex_ke_teks(teks):
+    """Ubah rumus LaTeX sederhana jadi teks biasa agar terbaca di PDF/Word."""
+    t = str(teks or "")
+    t = re.sub(r"\$\$?", "", t)
+    def _sup(m):
+        isi = m.group(1) if m.group(1) is not None else m.group(2)
+        return isi.translate(_SUP) if all(c in "0123456789+-=()n" for c in isi) else f"^({isi})"
+    t = re.sub(r"\^\{([^{}]*)\}|\^(\w)", _sup, t)
+    def _sub(m):
+        isi = m.group(1) if m.group(1) is not None else m.group(2)
+        return isi.translate(_SUB) if all(c in "0123456789+-=()" for c in isi) else f"_{isi}"
+    t = re.sub(r"_\{([^{}]*)\}|_(\d)", _sub, t)
+    for _ in range(4):
+        t = re.sub(r"\\d?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1)/(\2)", t)
+        t = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", t)
+    t = re.sub(r"\\sqrt\s*(\w)", r"√\1", t)
+    for a, b in ((r"\\cdot", "·"), (r"\\times", "×"), (r"\\div", "÷"), (r"\\leq?", "≤"), (r"\\geq?", "≥"),
+                 (r"\\neq", "≠"), (r"\\pm", "±"), (r"\\infty", "∞"), (r"\\pi", "π"), (r"\\approx", "≈"),
+                 (r"\\left|\\right", ""), (r"\\,|\;|\\!|\\ ", " "), (r"\\log", "log"), (r"\\text\{([^{}]*)\}", r"\1")):
+        t = re.sub(a, b, t)
+    return t.replace("{", "").replace("}", "").replace("\\", "").strip()
+
+
+def _ambil_gambar_cetak(url, lebar_maks=1000):
+    """Unduh gambar soal untuk dokumen. Mengembalikan (bytes_png, lebar, tinggi) atau None."""
+    try:
+        from PIL import Image, ImageOps
+        import io
+        fid = drive_id(url)
+        alamat = f"https://drive.google.com/uc?export=download&id={fid}" if fid else str(url)
+        resp = requests.get(alamat, timeout=25)
+        resp.raise_for_status()
+        g = ImageOps.exif_transpose(Image.open(io.BytesIO(resp.content))).convert("RGB")
+        if g.width > lebar_maks:
+            g = g.resize((lebar_maks, int(g.height * lebar_maks / g.width)))
+        buf = io.BytesIO()
+        g.save(buf, "PNG")
+        return buf.getvalue(), g.width, g.height
+    except Exception:
+        return None
+
+
+def susun_blok_cetak(t, daftar_soal, isi="soal", jawaban=None, hasil=None, nilai_txt=""):
+    """Daftar blok netral (judul, paragraf, gambar) untuk PDF dan Word. isi: soal | kunci | jawaban."""
+    blok = [("judul", str(t.get("Judul_Tugas") or "Tugas")),
+            ("kecil", f"{t.get('Mapel', '')} · {t.get('Nama_Siswa', '')} · {str(t.get('Tanggal', ''))[:10]}")]
+    if nilai_txt:
+        blok.append(("tebal", nilai_txt))
+    blok.append(("spasi",))
+    poin = {int(x["nomor"]): float(x.get("poin", 0) or 0) for x in (hasil or {}).get("rincian", [])}
+    jawaban = jawaban if isinstance(jawaban, dict) else {}
+    wacana_terakhir = None
+    for i, soal in enumerate(daftar_soal, 1):
+        w, teks = pisah_wacana(str(soal.get("Teks_Soal", "") or ""))
+        if w and w != wacana_terakhir:
+            blok.append(("kotak", _latex_ke_teks(w)))
+            wacana_terakhir = w
+        blok.append(("tebal", f"{i}. {_latex_ke_teks(teks) or '(lihat lampiran)'}"))
+        if str(soal.get("Url_Gambar", "") or "").strip():
+            gb = _ambil_gambar_cetak(soal["Url_Gambar"])
+            blok.append(("gambar",) + gb if gb else ("kecil", "[Gambar tidak dapat diunduh: " + str(soal["Url_Gambar"]) + "]"))
+        for nama, kol in (("Audio", "Url_Audio"), ("Video", "Url_Video"), ("Bacaan", "Url_Bacaan")):
+            if str(soal.get(kol, "") or "").strip():
+                blok.append(("kecil", f"{nama}: {soal[kol]}"))
+        opsi = soal.get("Opsi_List", [])
+        if isinstance(opsi, list):
+            for h, o in zip("ABCDEFGH", opsi):
+                o = str(o).strip()
+                blok.append(("p", o if re.fullmatch(r"[A-Ha-h][.)]?", o) else f"    {h}. {_latex_ke_teks(o)}"))
+        if isi == "jawaban":
+            jw = jawaban.get(str(i), "")
+            jw_txt = ", ".join(map(str, jw.values() if isinstance(jw, dict) else jw)) if isinstance(jw, (list, dict)) else str(jw)
+            status = "menunggu pemeriksaan" if i not in poin else ("BENAR" if poin[i] >= 0.999 else ("SEBAGIAN BENAR" if poin[i] > 0 else "SALAH"))
+            blok.append(("p", f"Jawaban siswa: {_latex_ke_teks(jw_txt) or '(kosong)'}  [{status}]"))
+        if isi in ("kunci", "jawaban"):
+            blok.append(("p", "Kunci: " + (_latex_ke_teks(soal.get("Kunci", "")) or "-")))
+            if str(soal.get("Pembahasan", "") or "").strip():
+                blok.append(("p", "Pembahasan: " + _latex_ke_teks(soal.get("Pembahasan"))))
+        blok.append(("spasi",))
+    return blok
+
+
+def blok_ke_docx(blok):
+    """Tulis dokumen Word (.docx) tanpa pustaka tambahan."""
+    import zipfile, io
+    from xml.sax.saxutils import escape
+    media, badan = [], []
+    def run(teks, tebal=False, ukuran=None):
+        pr = ("<w:b/>" if tebal else "") + (f'<w:sz w:val="{ukuran}"/>' if ukuran else "")
+        bagian = str(teks).split("\n")
+        isi = "<w:br/>".join(f'<w:t xml:space="preserve">{escape(b)}</w:t>' for b in bagian)
+        return f"<w:r><w:rPr>{pr}</w:rPr>{isi}</w:r>"
+    for b in blok:
+        jenis = b[0]
+        if jenis == "judul":
+            badan.append(f"<w:p>{run(b[1], True, 34)}</w:p>")
+        elif jenis == "tebal":
+            badan.append(f"<w:p>{run(b[1], True)}</w:p>")
+        elif jenis == "kecil":
+            badan.append(f"<w:p>{run(b[1], False, 18)}</w:p>")
+        elif jenis in ("p", "kotak"):
+            badan.append(f"<w:p>{run(b[1])}</w:p>")
+        elif jenis == "spasi":
+            badan.append("<w:p/>")
+        elif jenis == "gambar":
+            _, data, w, h = b
+            media.append(data)
+            n = len(media)
+            cx = min(5400000, w * 9525)
+            cy = int(cx * h / w)
+            badan.append(
+                '<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">'
+                f'<wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{n}" name="Gambar {n}"/>'
+                '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+                '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+                f'<pic:nvPicPr><pic:cNvPr id="{n}" name="gambar{n}.png"/><pic:cNvPicPr/></pic:nvPicPr>'
+                f'<pic:blipFill><a:blip r:embed="rImg{n}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+                f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+                '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>'
+                '</wp:inline></w:drawing></w:r></w:p>')
+    dokumen = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">'
+        "<w:body>" + "".join(badan) +
+        '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>'
+        "</w:body></w:document>")
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(f'<Relationship Id="rImg{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/gambar{n}.png"/>'
+                      for n in range(1, len(media) + 1)) + "</Relationships>")
+    tipe = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/>'
+            '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+    akar = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", tipe)
+        z.writestr("_rels/.rels", akar)
+        z.writestr("word/document.xml", dokumen)
+        z.writestr("word/_rels/document.xml.rels", rels)
+        for n, data in enumerate(media, 1):
+            z.writestr(f"word/media/gambar{n}.png", data)
+    return buf.getvalue()
+
+
+def blok_ke_pdf(blok):
+    """Tulis PDF dengan reportlab. Butuh paket reportlab di requirements.txt."""
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image as RLImage
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+    except Exception:
+        raise RuntimeError("Paket reportlab belum terpasang. Tambahkan baris 'reportlab' ke requirements.txt, atau pilih format Word.")
+    import io
+    from xml.sax.saxutils import escape
+    font, ada_unicode = "Helvetica", False
+    for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+                 "/usr/local/share/fonts/DejaVuSans.ttf"):
+        if os.path.exists(path):
+            try:
+                pdfmetrics.registerFont(TTFont("DejaVuSans", path))
+                font, ada_unicode = "DejaVuSans", True
+                break
+            except Exception:
+                pass
+    def aman(t):
+        t = str(t)
+        if ada_unicode:
+            return escape(t)
+        for a, b in (("√", "akar"), ("≤", "<="), ("≥", ">="), ("×", "x"), ("÷", ":"), ("·", "*"), ("≠", "!="), ("±", "+/-"), ("≈", "~"), ("π", "pi"), ("∞", "tak hingga")):
+            t = t.replace(a, b)
+        t = t.translate(str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ₀₁₂₃₄₅₆₇₈₉", "0123456789+-n0123456789"))
+        return escape(t.encode("latin-1", "replace").decode("latin-1"))
+    gaya = {
+        "judul": ParagraphStyle("j", fontName=font, fontSize=15, leading=19, spaceAfter=4),
+        "tebal": ParagraphStyle("t", fontName=font, fontSize=11, leading=15, spaceBefore=4),
+        "p": ParagraphStyle("p", fontName=font, fontSize=10.5, leading=14),
+        "kecil": ParagraphStyle("k", fontName=font, fontSize=8.5, leading=11, textColor="#555555"),
+        "kotak": ParagraphStyle("o", fontName=font, fontSize=10, leading=14, backColor="#eef2f7", borderPadding=6, spaceAfter=8),
+    }
+    isi = []
+    for b in blok:
+        if b[0] == "spasi":
+            isi.append(Spacer(1, 8))
+        elif b[0] == "gambar":
+            _, data, w, h = b
+            lebar = min(380, w * 0.75)
+            isi.append(RLImage(io.BytesIO(data), width=lebar, height=lebar * h / w))
+        else:
+            isi.append(Paragraph(aman(b[1]).replace("\n", "<br/>"), gaya[b[0]]))
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=A4, leftMargin=42, rightMargin=42, topMargin=42, bottomMargin=42).build(isi)
+    return buf.getvalue()
+
+
+def tampilkan_cetak_tugas(daftar_tugas_online):
+    """Panel tutor: cetak tugas online ke PDF atau Word, dengan gambar soal."""
+    peta = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in daftar_tugas_online}
+    pilih = st.selectbox("Pilih tugas online:", list(peta.keys()), key="cetak_pilih")
+    t = peta[pilih]
+    isi_label = st.radio("Isi cetakan:", ["Soal saja", "Soal + kunci & pembahasan", "Soal + jawaban siswa + hasil"], key="cetak_isi")
+    format_cetak = st.radio("Format:", ["Word (.docx)", "PDF"], horizontal=True, key="cetak_format")
+    st.caption("Gambar soal ikut dicetak. Audio dan video tidak bisa dicetak, jadi hanya ditulis link-nya. "
+               "Untuk huruf Arab, pilih Word.")
+    kunci_hasil = "_cetak_hasil"
+    if st.button("📄 Siapkan file", key="cetak_siapkan"):
+        try:
+            with st.spinner("Menyusun dokumen…"):
+                daftar_soal, _mode = buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))
+                isi = "soal" if isi_label == "Soal saja" else ("kunci" if "kunci" in isi_label else "jawaban")
+                jawaban, hasil, nilai_txt = {}, None, ""
+                if isi == "jawaban":
+                    for j in baca_jawaban_tergabung(get_answers_worksheet(), segarkan=True):
+                        if str(j.get("ID_Tugas", "")).strip() == str(t.get("ID_Tugas", "")).strip():
+                            jawaban = json.loads(j.get("Jawaban_JSON", "{}") or "{}")
+                            break
+                    hasil = hitung_nilai_objektif(daftar_soal, jawaban)
+                    try:
+                        nilai_txt = next((f"Nilai: {n.get('Nilai', '-')}" for n in baca_nilai_tugas_terpadu()
+                                          if kunci_nilai_penugasan(n) == (str(t.get("ID_Tugas", "")).strip(), str(t.get("ID_Siswa", "")).strip())), "")
+                    except Exception:
+                        nilai_txt = ""
+                blok = susun_blok_cetak(t, daftar_soal, isi, jawaban, hasil, nilai_txt)
+                nama_dasar = re.sub(r"[^A-Za-z0-9_-]+", "_", str(t.get("Judul_Tugas") or "tugas")).strip("_") or "tugas"
+                if format_cetak.startswith("Word"):
+                    st.session_state[kunci_hasil] = {"data": blok_ke_docx(blok), "nama": nama_dasar + ".docx",
+                        "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+                else:
+                    st.session_state[kunci_hasil] = {"data": blok_ke_pdf(blok), "nama": nama_dasar + ".pdf", "mime": "application/pdf"}
+        except Exception as exc:
+            st.session_state.pop(kunci_hasil, None)
+            st.error(f"Gagal menyusun file: {exc}")
+    siap = st.session_state.get(kunci_hasil)
+    if siap:
+        st.download_button(f"⬇️ Unduh {siap['nama']}", siap["data"], file_name=siap["nama"], mime=siap["mime"],
+                           key="cetak_unduh", use_container_width=True)
+
+
 def _tampilkan_kunci_semua(daftar_soal):
     st.markdown("**🔑 Kunci & pembahasan**")
     for i, soal in enumerate(daftar_soal, 1):
@@ -6466,6 +6715,9 @@ def _tampilkan_soal_dan_jawaban(daftar_soal, jawaban, hasil, tugas=None):
             tampil_soal_md(i, teks, st_w)
         else:
             st.markdown(f"**{i}. Lihat soal nomor {i} pada lampiran di atas.**")
+        if str(soal.get("Url_Gambar", "") or "").strip():
+            st.image(img_url(soal["Url_Gambar"]), use_container_width=True)
+        tampilkan_media_soal(soal)
         opsi = soal.get("Opsi_List", [])
         if isinstance(opsi, list) and opsi:
             for h, o in zip("ABCDEFGH", opsi):
@@ -7658,7 +7910,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "29-11-2026 · Kunci opsional untuk siswa, hapus permanen hanya Owner v19"
+VERSI_KODE = "29-11-2026 · Cetak PDF/Word, media di hasil siswa v20"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -9713,6 +9965,9 @@ elif peran == "🔒 Pengajar / Tutor":
                                             st.error("Tugas tidak ditemukan atau datanya tidak bisa diperbarui.")
                                     except Exception as _e:
                                         st.error(f"Gagal menyimpan: {_e}")
+                        if _tugas_kunci:
+                            with st.expander("🖨️ Cetak tugas online (PDF / Word)"):
+                                tampilkan_cetak_tugas(_tugas_kunci)
                         if bisa_batal:
                             with st.expander("🚫 Batalkan tugas"):
                                 peta_batal = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {t.get('Jenis_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in bisa_batal}
