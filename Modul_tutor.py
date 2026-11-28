@@ -6679,12 +6679,149 @@ def tampilkan_cetak_tugas(daftar_tugas_online):
                            key="cetak_unduh", use_container_width=True)
 
 
-def _tampilkan_kunci_semua(daftar_soal):
-    st.markdown("**🔑 Kunci & pembahasan**")
+def tampilkan_kelola_tugas_siswa(nama_pantau, tutor_id):
+    """Alat tutor per siswa: daftar, edit, tampilan hasil ke siswa, cetak, batalkan. Hanya tugas milik tutor."""
+    try:
+        sid_pantau = get_siswa_id_by_nama(nama_pantau)
+        semua_tugas = [t for t in get_student_tasks()
+                       if str(t.get("Nama_Siswa", "")).strip().lower() == nama_pantau.strip().lower()
+                       and not adalah_materi(t)  # Materi lama diarsipkan, bukan ditampilkan.
+                       and tugas_milik_tutor(t, tutor_id)]
+        # Status dicocokkan lewat pasangan ID tugas + ID siswa pada baris tugas itu sendiri,
+        # bukan lewat pencarian nama (nama ganda atau ID kosong membuat status salah).
+        pasangan_pantau = {
+            (str(t.get("ID_Tugas", "")).strip(),
+             str(t.get("ID_Siswa", "")).strip() or str(sid_pantau or "").strip())
+            for t in semua_tugas
+        }
+        try:
+            jwb_pantau = [x for x in baca_jawaban_tergabung(get_answers_worksheet())
+                          if (str(x.get("ID_Tugas", "")).strip(), str(x.get("ID_Siswa", "")).strip()) in pasangan_pantau]
+        except Exception:
+            jwb_pantau = []
+        sesi_pantau = {}
+        try:
+            for s in baca_records_aman(get_active_task_worksheet()):
+                st_s = str(s.get("Status", "")).strip().lower()
+                pasang_s = (str(s.get("ID_Tugas", "")).strip(), str(s.get("ID_Siswa", "")).strip())
+                if st_s in ("aktif", "kedaluwarsa") and pasang_s in pasangan_pantau:
+                    sesi_pantau[pasang_s[0]] = st_s
+        except Exception:
+            sesi_pantau = {}
+        status_pantau = {str(x.get("ID_Tugas", "")): str(x.get("Status", "")) for x in jwb_pantau}
+        try:
+            nilai_pantau = {kunci_nilai_penugasan(n)
+                            for n in baca_nilai_tugas_terpadu()
+                            if all(kunci_nilai_penugasan(n))}
+        except Exception:
+            nilai_pantau = set()
+
+        with st.expander("📋 Daftar tugas & PR (status dan tenggat)", expanded=False):
+            saring = st.radio("Tampilkan:", ["Semua", "PR", "Tugas sesi"], horizontal=True, key="kelola_saring")
+            baris = []
+            for t in reversed(semua_tugas):
+                if saring == "PR" and not adalah_pr(t):
+                    continue
+                if saring == "Tugas sesi" and adalah_pr(t):
+                    continue
+                if "batal" in str(t.get("Status_Tugas", "")).lower():
+                    label = "🚫 Dibatalkan"
+                else:
+                    label = label_status(t, status_pantau, nilai_pantau, sesi_pantau)[1]
+                baris.append({
+                    "Kategori": "PR" if adalah_pr(t) else "Tugas sesi",
+                    "Mapel": t.get("Mapel"), "Judul": t.get("Judul_Tugas"),
+                    "Jenis": t.get("Jenis_Tugas"), "Tenggat": t.get("Tenggat") or "-",
+                    "Diberikan": str(t.get("Tanggal", ""))[:10], "Status": label,
+                })
+            if baris:
+                st.dataframe(pd.DataFrame(baris), use_container_width=True, hide_index=True)
+            else:
+                st.info("Belum ada penugasan untuk siswa ini.")
+
+        # Batalkan tugas yang salah kirim (hanya yang belum dikerjakan)
+        bisa_batal = [t for t in semua_tugas
+                      if "batal" not in str(t.get("Status_Tugas", "")).lower()
+                      and label_status(t, status_pantau, nilai_pantau)[0] in ("belum", "draft", "materi", "dikirim", "dinilai")]
+        _bisa_edit = [t for t in bisa_batal if label_status(t, status_pantau, nilai_pantau)[0] in ("belum", "draft", "materi", "dikirim", "dinilai")]
+        if _bisa_edit:
+            with st.expander("✏️ Edit tugas yang sudah tersimpan/terkirim"):
+                _peta_edit = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {str(t.get('Tanggal', ''))[:10]} | {label_status(t, status_pantau, nilai_pantau)[1]}": t for t in _bisa_edit}
+                _pilih_edit = st.selectbox("Pilih tugas:", list(_peta_edit.keys()), key="kelola_edit_pilih")
+                _t_edit = _peta_edit[_pilih_edit]
+                _sudah_dikerjakan = label_status(_t_edit, status_pantau, nilai_pantau)[0] in ("dikirim", "dinilai")
+                if _sudah_dikerjakan:
+                    st.caption("Siswa sudah mengirim jawaban, jadi hanya judul dan instruksi yang bisa diubah agar jawaban tidak rusak.")
+                _kunci_e = str(_t_edit.get("ID_Tugas", ""))
+                _judul_e = st.text_input("Judul tugas:", str(_t_edit.get("Judul_Tugas", "")), key=f"edit_judul_{_kunci_e}")
+                _instr_e = st.text_area("Instruksi:", str(_t_edit.get("Instruksi", "")), key=f"edit_instr_{_kunci_e}")
+                _ubah = {"Judul_Tugas": _judul_e.strip(), "Instruksi": _instr_e.strip()}
+                if not _sudah_dikerjakan:
+                    _timer_e = st.text_input("Timer (menit, kosongkan bila tanpa timer):", str(_t_edit.get("Timer_Menit", "")), key=f"edit_timer_{_kunci_e}")
+                    _tenggat_e = st.text_input("Tenggat:", str(_t_edit.get("Tenggat", "")), key=f"edit_tenggat_{_kunci_e}")
+                    _ubah.update({"Timer_Menit": _timer_e.strip(), "Tenggat": _tenggat_e.strip()})
+                if st.button("💾 Simpan perubahan tugas", key=f"edit_simpan_{_kunci_e}", disabled=not _judul_e.strip()):
+                    try:
+                        if edit_tugas_terkirim(get_worksheet("Tugas_Sesi_Siswa_v2"), _kunci_e, _ubah):
+                            st.success("Tugas diperbarui.")
+                            st.rerun()
+                        else:
+                            st.error("Tugas tidak ditemukan di sheet.")
+                    except Exception as _e:
+                        st.error(f"Gagal menyimpan: {_e}")
+        _tugas_kunci = [t for t in semua_tugas if "batal" not in str(t.get("Status_Tugas", "")).lower()
+                        and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[0]
+                        and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[1] == TASK_MODE_ONLINE]
+        if _tugas_kunci:
+            with st.expander("🔑 Yang dilihat siswa setelah mengirim (online)", expanded=False):
+                _peta_k = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in _tugas_kunci}
+                _pilih_k = st.selectbox("Pilih tugas online:", list(_peta_k.keys()), key="kelola_kunci_pilih")
+                _t_k = _peta_k[_pilih_k]
+                _id_k = str(_t_k.get("ID_Tugas", ""))
+                _skrg = baca_tingkat_tampil(_t_k)
+                st.caption("Saat ini: " + TINGKAT_TAMPIL[_skrg])
+                _baru = st.radio("Siswa melihat:", list(TINGKAT_TAMPIL), index=list(TINGKAT_TAMPIL).index(_skrg),
+                                 format_func=lambda k: TINGKAT_TAMPIL[k], key=f"kelola_kunci_radio_{_id_k}")
+                if st.button("💾 Simpan pilihan", key=f"kelola_kunci_simpan_{_id_k}", disabled=(_baru == _skrg)):
+                    try:
+                        if set_tampil_kunci(get_worksheet("Tugas_Sesi_Siswa_v2"), _id_k, _baru):
+                            st.success("Tersimpan. Siswa langsung melihat perubahan ini.")
+                            st.rerun()
+                        else:
+                            st.error("Tugas tidak ditemukan atau datanya tidak bisa diperbarui.")
+                    except Exception as _e:
+                        st.error(f"Gagal menyimpan: {_e}")
+        if _tugas_kunci:
+            with st.expander("🖨️ Cetak tugas online (PDF / Word)"):
+                tampilkan_cetak_tugas(_tugas_kunci)
+        if bisa_batal:
+            with st.expander("🚫 Batalkan tugas"):
+                peta_batal = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {t.get('Jenis_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in bisa_batal}
+                pilih_batal = st.selectbox("Pilih tugas:", list(peta_batal.keys()), key="kelola_batal_pilih")
+                _kode_batal = label_status(peta_batal[pilih_batal], status_pantau, nilai_pantau)[0]
+                if _kode_batal in ("dikirim", "dinilai"):
+                    st.warning("Siswa sudah mengirim jawaban. Tugas hanya disembunyikan; jawaban dan nilai tetap tersimpan, dan pemilik portal bisa memulihkannya.")
+                yakin_batal = st.checkbox("Saya yakin membatalkan tugas ini (siswa tidak akan melihatnya lagi).", key="kelola_batal_yakin")
+                if st.button("Batalkan tugas", disabled=not yakin_batal, key="kelola_batal_tombol"):
+                    try:
+                        if edit_tugas_terkirim(get_worksheet("Tugas_Sesi_Siswa_v2"),
+                                               peta_batal[pilih_batal].get("ID_Tugas"), {"Status_Tugas": "Dibatalkan"}):
+                            st.success("Tugas dibatalkan.")
+                            st.rerun()
+                        else:
+                            st.error("Tugas tidak ditemukan di sheet.")
+                    except Exception as _e:
+                        st.error(f"Gagal membatalkan: {_e}")
+    except Exception as e:
+        st.error(f"Data tugas siswa belum dapat ditampilkan: {e}")
+
+
+def _tampilkan_kunci_semua(daftar_soal, tingkat="kp"):
+    st.markdown("**🔑 Kunci" + (" & pembahasan" if tingkat == "kp" else "") + "**")
     for i, soal in enumerate(daftar_soal, 1):
         kunci = rapikan_rumus(str(soal.get("Kunci", "") or "").strip()) or "-"
         st.markdown(f"**{i}.** Kunci: {kunci}")
-        if str(soal.get("Pembahasan", "") or "").strip():
+        if tingkat == "kp" and str(soal.get("Pembahasan", "") or "").strip():
             st.caption("📖 " + rapikan_rumus(soal.get("Pembahasan")))
 
 
@@ -6726,9 +6863,10 @@ def _tampilkan_soal_dan_jawaban(daftar_soal, jawaban, hasil, tugas=None):
                 isi_opsi = o.strip() if re.fullmatch(r"[A-Ha-h][.)]?", o.strip()) else f"{h}. {rapikan_rumus(o)}"
                 st.markdown(("👉 " if dipilih else "&nbsp;&nbsp;&nbsp;&nbsp;") + isi_opsi)
         st.caption("Jawabanmu: " + (rapikan_rumus(", ".join(jw_list)) if jw_list else "(kosong)"))
-        if baca_tampil_kunci(tugas):
+        _tingkat = baca_tingkat_tampil(tugas)
+        if _tingkat in ("kunci", "kp"):
             st.markdown("🔑 **Kunci:** " + (rapikan_rumus(str(soal.get("Kunci", "") or "").strip()) or "-"))
-            if str(soal.get("Pembahasan", "") or "").strip():
+            if _tingkat == "kp" and str(soal.get("Pembahasan", "") or "").strip():
                 st.markdown("📖 **Pembahasan:** " + rapikan_rumus(soal.get("Pembahasan")))
         st.divider()
 
@@ -6752,8 +6890,11 @@ def tampilkan_hasil_objektif_siswa(daftar_soal, jawaban, id_tugas=None, id_siswa
     st.markdown("**📋 Hasil per soal**")
     if rinci:
         _tampilkan_soal_dan_jawaban(daftar_soal, jawaban, hasil, tugas)
-        if not baca_tampil_kunci(tugas):
+        _tk = baca_tingkat_tampil(tugas)
+        if _tk == "bs":
             st.caption("Kunci dan pembahasan akan dibahas bersama tutor.")
+        elif _tk == "kunci":
+            st.caption("Pembahasan akan dibahas bersama tutor.")
         return
     baris = []
     for x in hasil["rincian"]:
@@ -6905,20 +7046,33 @@ def buka_soal_dan_mode(nilai_json, jenis_tugas=""):
     return data, mode
 
 
-def baca_tampil_kunci(t):
-    """True jika tutor mengizinkan siswa melihat kunci & pembahasan tugas ini."""
+TINGKAT_TAMPIL = {"bs": "Benar/salah saja", "kunci": "Benar/salah + kunci", "kp": "Benar/salah + kunci + pembahasan"}
+
+
+def baca_tingkat_tampil(t):
+    """Tingkat yang boleh dilihat siswa: bs | kunci | kp. Nilai lama True dianggap kp."""
     try:
         data = json.loads(str((t or {}).get("Soal_JSON", "") or "[]"))
     except (ValueError, TypeError):
-        return False
+        return "bs"
     if isinstance(data, list) and data and isinstance(data[0], dict) and TASK_META_KEY in data[0]:
         meta = data[0].get(TASK_META_KEY, {})
-        return bool(isinstance(meta, dict) and meta.get("tampil_kunci"))
-    return False
+        v = meta.get("tampil_kunci") if isinstance(meta, dict) else None
+        if v is True:
+            return "kp"
+        if v in ("kunci", "kp"):
+            return v
+    return "bs"
 
 
-def set_tampil_kunci(ws, id_tugas, nilai):
-    """Simpan bendera tampil_kunci di metadata Soal_JSON pada baris segar. Soal dan jawaban tidak berubah."""
+def baca_tampil_kunci(t):
+    return baca_tingkat_tampil(t) != "bs"
+
+
+def set_tampil_kunci(ws, id_tugas, tingkat):
+    """Simpan tingkat tampilan (bs|kunci|kp) di metadata Soal_JSON pada baris segar."""
+    if tingkat not in TINGKAT_TAMPIL:
+        return False
     data = ws.get_all_values()
     headers = [str(h).strip() for h in data[0]] if data else []
     if "ID_Tugas" not in headers or "Soal_JSON" not in headers:
@@ -6938,7 +7092,10 @@ def set_tampil_kunci(ws, id_tugas, nilai):
             else:
                 meta = {"mode": TASK_MODE_ONLINE}
                 daftar.insert(0, {TASK_META_KEY: meta})
-            meta["tampil_kunci"] = bool(nilai)
+            if tingkat == "bs":
+                meta.pop("tampil_kunci", None)
+            else:
+                meta["tampil_kunci"] = tingkat
             daftar[0] = {TASK_META_KEY: meta}
             teks = json.dumps(daftar, ensure_ascii=False)
             if len(teks) > BATAS_SEL_SHEETS + 4000:
@@ -7567,8 +7724,8 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                 if not soal_dari_lampiran_awal:
                     try:
                         tampilkan_hasil_objektif_siswa(daftar_soal, old_answer, task_id, siswa_id)
-                        if baca_tampil_kunci(t):
-                            _tampilkan_kunci_semua(daftar_soal)
+                        if baca_tingkat_tampil(t) != "bs":
+                            _tampilkan_kunci_semua(daftar_soal, baca_tingkat_tampil(t))
                     except Exception as _e:
                         st.caption(f"Rincian hasil belum bisa ditampilkan ({_e.__class__.__name__}). Tekan 🔄 Muat ulang data.")
                 if st.session_state.get(f"_galat_auto_{task_id}"):
@@ -7910,7 +8067,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "29-11-2026 · Cetak PDF/Word, media di hasil siswa v20"
+VERSI_KODE = "29-11-2026 · Portofolio tertata, tingkat tampil siswa v21"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -8390,7 +8547,6 @@ elif peran == "🔒 Pengajar / Tutor":
                 "🏠 Beranda",
                 "📝 Persiapan Sesi & Bank Soal",
                 "📚 Koleksi Soal",
-                "📋 Pantau Tugas & PR",
                 "📊 Portofolio Siswa",
                 "🕒 Kehadiran Siswa",
                 "🗓️ Evaluasi Susulan",
@@ -9836,493 +9992,344 @@ elif peran == "🔒 Pengajar / Tutor":
         elif menu_tutor == "📚 Koleksi Soal":
             tampilkan_koleksi_soal(st.session_state.get("tutor_nama", ""))
 
-        elif menu_tutor == "📋 Pantau Tugas & PR":
-                st.header("📋 Pantau Tugas & PR")
-                st.caption("Lihat semua tugas dan PR yang pernah diberikan ke seorang siswa, statusnya, dan tenggatnya.")
-                try:
-                    pilihan_pantau = get_siswa_aktif()
-                except Exception as e:
-                    pilihan_pantau = []
-                    st.error(f"Daftar siswa belum dapat dibaca: {e}")
-                cari_pantau = st.text_input(
-                    "🔍 Cari nama siswa:",
-                    key="cari_pantau_siswa",
-                    placeholder="Ketik nama siswa..."
-                ).strip().lower()
-                hasil_pantau, pesan_pantau = cari_siswa_terbatas(cari_pantau, pilihan_pantau)
-                if hasil_pantau and pesan_pantau:
-                    st.caption(pesan_pantau)
-                if cari_pantau and hasil_pantau:
-                    nama_pantau = st.selectbox(
-                        "Pilih siswa yang cocok:",
-                        hasil_pantau,
-                        key="pantau_siswa_hasil"
-                    )
-                    try:
-                        sid_pantau = get_siswa_id_by_nama(nama_pantau)
-                        semua_tugas = [t for t in get_student_tasks()
-                                       if str(t.get("Nama_Siswa", "")).strip().lower() == nama_pantau.strip().lower()
-                                       and not adalah_materi(t)]  # Materi lama diarsipkan, bukan ditampilkan.
-                        # Status dicocokkan lewat pasangan ID tugas + ID siswa pada baris tugas itu sendiri,
-                        # bukan lewat pencarian nama (nama ganda atau ID kosong membuat status salah).
-                        pasangan_pantau = {
-                            (str(t.get("ID_Tugas", "")).strip(),
-                             str(t.get("ID_Siswa", "")).strip() or str(sid_pantau or "").strip())
-                            for t in semua_tugas
-                        }
-                        try:
-                            jwb_pantau = [x for x in baca_jawaban_tergabung(get_answers_worksheet())
-                                          if (str(x.get("ID_Tugas", "")).strip(), str(x.get("ID_Siswa", "")).strip()) in pasangan_pantau]
-                        except Exception:
-                            jwb_pantau = []
-                        sesi_pantau = {}
-                        try:
-                            for s in baca_records_aman(get_active_task_worksheet()):
-                                st_s = str(s.get("Status", "")).strip().lower()
-                                pasang_s = (str(s.get("ID_Tugas", "")).strip(), str(s.get("ID_Siswa", "")).strip())
-                                if st_s in ("aktif", "kedaluwarsa") and pasang_s in pasangan_pantau:
-                                    sesi_pantau[pasang_s[0]] = st_s
-                        except Exception:
-                            sesi_pantau = {}
-                        status_pantau = {str(x.get("ID_Tugas", "")): str(x.get("Status", "")) for x in jwb_pantau}
-                        try:
-                            nilai_pantau = {kunci_nilai_penugasan(n)
-                                            for n in baca_nilai_tugas_terpadu()
-                                            if all(kunci_nilai_penugasan(n))}
-                        except Exception:
-                            nilai_pantau = set()
-
-                        saring = st.radio("Tampilkan:", ["Semua", "PR", "Tugas sesi"], horizontal=True, key="pantau_saring")
-                        baris = []
-                        for t in reversed(semua_tugas):
-                            if saring == "PR" and not adalah_pr(t):
-                                continue
-                            if saring == "Tugas sesi" and adalah_pr(t):
-                                continue
-                            if "batal" in str(t.get("Status_Tugas", "")).lower():
-                                label = "🚫 Dibatalkan"
-                            else:
-                                label = label_status(t, status_pantau, nilai_pantau, sesi_pantau)[1]
-                            baris.append({
-                                "Kategori": "PR" if adalah_pr(t) else "Tugas sesi",
-                                "Mapel": t.get("Mapel"), "Judul": t.get("Judul_Tugas"),
-                                "Jenis": t.get("Jenis_Tugas"), "Tenggat": t.get("Tenggat") or "-",
-                                "Diberikan": str(t.get("Tanggal", ""))[:10], "Status": label,
-                            })
-                        if baris:
-                            st.dataframe(pd.DataFrame(baris), use_container_width=True, hide_index=True)
-                        else:
-                            st.info("Belum ada penugasan untuk siswa ini.")
-
-                        # Batalkan tugas yang salah kirim (hanya yang belum dikerjakan)
-                        bisa_batal = [t for t in semua_tugas
-                                      if "batal" not in str(t.get("Status_Tugas", "")).lower()
-                                      and label_status(t, status_pantau, nilai_pantau)[0] in ("belum", "draft", "materi", "dikirim", "dinilai")]
-                        _bisa_edit = [t for t in bisa_batal if label_status(t, status_pantau, nilai_pantau)[0] in ("belum", "draft", "materi", "dikirim", "dinilai")]
-                        if _bisa_edit:
-                            with st.expander("✏️ Edit tugas yang sudah tersimpan/terkirim"):
-                                _peta_edit = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {str(t.get('Tanggal', ''))[:10]} | {label_status(t, status_pantau, nilai_pantau)[1]}": t for t in _bisa_edit}
-                                _pilih_edit = st.selectbox("Pilih tugas:", list(_peta_edit.keys()), key="pantau_edit_pilih")
-                                _t_edit = _peta_edit[_pilih_edit]
-                                _sudah_dikerjakan = label_status(_t_edit, status_pantau, nilai_pantau)[0] in ("dikirim", "dinilai")
-                                if _sudah_dikerjakan:
-                                    st.caption("Siswa sudah mengirim jawaban, jadi hanya judul dan instruksi yang bisa diubah agar jawaban tidak rusak.")
-                                _kunci_e = str(_t_edit.get("ID_Tugas", ""))
-                                _judul_e = st.text_input("Judul tugas:", str(_t_edit.get("Judul_Tugas", "")), key=f"edit_judul_{_kunci_e}")
-                                _instr_e = st.text_area("Instruksi:", str(_t_edit.get("Instruksi", "")), key=f"edit_instr_{_kunci_e}")
-                                _ubah = {"Judul_Tugas": _judul_e.strip(), "Instruksi": _instr_e.strip()}
-                                if not _sudah_dikerjakan:
-                                    _timer_e = st.text_input("Timer (menit, kosongkan bila tanpa timer):", str(_t_edit.get("Timer_Menit", "")), key=f"edit_timer_{_kunci_e}")
-                                    _tenggat_e = st.text_input("Tenggat:", str(_t_edit.get("Tenggat", "")), key=f"edit_tenggat_{_kunci_e}")
-                                    _ubah.update({"Timer_Menit": _timer_e.strip(), "Tenggat": _tenggat_e.strip()})
-                                if st.button("💾 Simpan perubahan tugas", key=f"edit_simpan_{_kunci_e}", disabled=not _judul_e.strip()):
-                                    try:
-                                        if edit_tugas_terkirim(get_worksheet("Tugas_Sesi_Siswa_v2"), _kunci_e, _ubah):
-                                            st.success("Tugas diperbarui.")
-                                            st.rerun()
-                                        else:
-                                            st.error("Tugas tidak ditemukan di sheet.")
-                                    except Exception as _e:
-                                        st.error(f"Gagal menyimpan: {_e}")
-                        _tugas_kunci = [t for t in semua_tugas if "batal" not in str(t.get("Status_Tugas", "")).lower()
-                                        and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[0]
-                                        and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[1] == TASK_MODE_ONLINE]
-                        if _tugas_kunci:
-                            with st.expander("🔑 Tampilkan kunci & pembahasan ke siswa"):
-                                _peta_k = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in _tugas_kunci}
-                                _pilih_k = st.selectbox("Pilih tugas online:", list(_peta_k.keys()), key="pantau_kunci_pilih")
-                                _t_k = _peta_k[_pilih_k]
-                                _id_k = str(_t_k.get("ID_Tugas", ""))
-                                _skrg = baca_tampil_kunci(_t_k)
-                                st.caption("Saat ini: " + ("✅ kunci & pembahasan DITAMPILKAN ke siswa." if _skrg else "🔒 kunci & pembahasan DISEMBUNYIKAN dari siswa."))
-                                _nilai_k = st.checkbox("Tampilkan kunci & pembahasan ke siswa (setelah mereka mengirim jawaban)", value=_skrg, key=f"pantau_kunci_cek_{_id_k}")
-                                if st.button("💾 Simpan pilihan", key=f"pantau_kunci_simpan_{_id_k}", disabled=(_nilai_k == _skrg)):
-                                    try:
-                                        if set_tampil_kunci(get_worksheet("Tugas_Sesi_Siswa_v2"), _id_k, _nilai_k):
-                                            st.success("Tersimpan.")
-                                            st.rerun()
-                                        else:
-                                            st.error("Tugas tidak ditemukan atau datanya tidak bisa diperbarui.")
-                                    except Exception as _e:
-                                        st.error(f"Gagal menyimpan: {_e}")
-                        if _tugas_kunci:
-                            with st.expander("🖨️ Cetak tugas online (PDF / Word)"):
-                                tampilkan_cetak_tugas(_tugas_kunci)
-                        if bisa_batal:
-                            with st.expander("🚫 Batalkan tugas"):
-                                peta_batal = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {t.get('Jenis_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in bisa_batal}
-                                pilih_batal = st.selectbox("Pilih tugas:", list(peta_batal.keys()), key="pantau_batal_pilih")
-                                _kode_batal = label_status(peta_batal[pilih_batal], status_pantau, nilai_pantau)[0]
-                                if _kode_batal in ("dikirim", "dinilai"):
-                                    st.warning("Siswa sudah mengirim jawaban. Tugas hanya disembunyikan; jawaban dan nilai tetap tersimpan, dan pemilik portal bisa memulihkannya.")
-                                yakin_batal = st.checkbox("Saya yakin membatalkan tugas ini (siswa tidak akan melihatnya lagi).", key="pantau_batal_yakin")
-                                if st.button("Batalkan tugas", disabled=not yakin_batal, key="pantau_batal_tombol"):
-                                    try:
-                                        if edit_tugas_terkirim(get_worksheet("Tugas_Sesi_Siswa_v2"),
-                                                               peta_batal[pilih_batal].get("ID_Tugas"), {"Status_Tugas": "Dibatalkan"}):
-                                            st.success("Tugas dibatalkan.")
-                                            st.rerun()
-                                        else:
-                                            st.error("Tugas tidak ditemukan di sheet.")
-                                    except Exception as _e:
-                                        st.error(f"Gagal membatalkan: {_e}")
-                    except Exception as e:
-                        st.error(f"Pantauan belum dapat ditampilkan: {e}")
-                elif cari_pantau:
-                    st.warning(pesan_pantau or "Siswa aktif tidak ditemukan.")
-                else:
-                    st.info("Ketik nama siswa untuk melihat tugas dan PR.")
-
         elif menu_tutor == "📊 Portofolio Siswa":
                 st.header("📊 Portofolio & Pemeriksaan Jawaban Siswa")
-                st.subheader("📈 Ringkasan perkembangan siswa")
-                tutor_id_portofolio = str(st.session_state.get("tutor_id", "")).strip()
-                tutor_nama_portofolio = str(st.session_state.get("tutor_nama", "")).strip().casefold()
+                _bagian = st.radio(
+                    "Tampilkan:", ["📥 Perlu diperiksa", "✅ Nilai otomatis", "👤 Per siswa", "🗂️ Rekap lama"],
+                    horizontal=True, key="portofolio_bagian", label_visibility="collapsed")
+                if _bagian == "👤 Per siswa":
+                    st.subheader("📈 Ringkasan perkembangan siswa")
+                    tutor_id_portofolio = str(st.session_state.get("tutor_id", "")).strip()
+                    tutor_nama_portofolio = str(st.session_state.get("tutor_nama", "")).strip().casefold()
 
-                def _tugas_milik_tutor_login(t):
-                    return tugas_milik_tutor(t, tutor_id_portofolio)
+                    def _tugas_milik_tutor_login(t):
+                        return tugas_milik_tutor(t, tutor_id_portofolio)
 
-                try:
-                    st.caption("Ringkasan hanya menampilkan tugas yang Anda berikan sendiri.")
-                    kata_cari_siswa = st.text_input(
-                        "Ketik nama siswa (minimal 3 huruf):",
-                        key="cari_siswa_laporan_736"
-                    ).strip()
-                    nama_siswa_laporan = "— Pilih siswa —"
-                    if kata_cari_siswa:
-                        if len(kata_cari_siswa) < 3:
-                            st.caption("Ketik minimal 3 huruf untuk mencari.")
-                        else:
-                            cocok_nama = sorted({
-                                n for n in get_siswa_aktif()
-                                if kata_cari_siswa.casefold() in n.casefold()
-                            })
-                            if not cocok_nama:
-                                st.info("Tidak ada siswa aktif dengan nama tersebut.")
-                            elif len(cocok_nama) == 1:
-                                nama_siswa_laporan = cocok_nama[0]
+                    try:
+                        st.caption("Ringkasan hanya menampilkan tugas yang Anda berikan sendiri.")
+                        kata_cari_siswa = st.text_input(
+                            "Ketik nama siswa (minimal 3 huruf):",
+                            key="cari_siswa_laporan_736"
+                        ).strip()
+                        nama_siswa_laporan = "— Pilih siswa —"
+                        if kata_cari_siswa:
+                            if len(kata_cari_siswa) < 3:
+                                st.caption("Ketik minimal 3 huruf untuk mencari.")
                             else:
-                                nama_siswa_laporan = st.selectbox(
-                                    "Ada beberapa nama yang cocok, pilih salah satu:",
-                                    ["— Pilih siswa —"] + cocok_nama[:8],
-                                    key=f"pilih_cocok_laporan_736_{kata_cari_siswa.casefold()}"
-                                )
-                                if len(cocok_nama) > 8:
-                                    st.caption("Hanya 8 nama pertama yang ditampilkan. Ketik nama lebih lengkap untuk mempersempit.")
-                    if nama_siswa_laporan != "— Pilih siswa —":
-                        semua_tugas_laporan = [x for x in get_student_tasks() if _tugas_milik_tutor_login(x)]
-                        semua_jawaban_laporan = baca_jawaban_tergabung(get_worksheet("DB_Jawaban_Siswa"))
-                        semua_nilai_laporan = baca_nilai_tugas_terpadu()
-                        tampilkan_laporan_perkembangan(
-                            nama_siswa_laporan, semua_tugas_laporan,
-                            semua_jawaban_laporan, semua_nilai_laporan
-                        )
-                        tugas_siswa_laporan = [
-                            x for x in semua_tugas_laporan
-                            if str(x.get("Nama_Siswa", "")).strip().casefold() == nama_siswa_laporan.strip().casefold()
-                            and not adalah_materi(x)
-                        ]
-                        # Tampilkan foto/PDF hasil mandiri pada Portofolio, dengan relasi ID tugas + ID siswa.
-                        if tugas_siswa_laporan:
-                            lampiran_portofolio = []
-                            for tugas_laporan in tugas_siswa_laporan:
-                                lampiran_portofolio.extend(
-                                    baca_lampiran_jawaban(
-                                        tugas_laporan.get("ID_Tugas", ""),
-                                        tugas_laporan.get("ID_Siswa", ""),
-                                        refresh=True
+                                cocok_nama = sorted({
+                                    n for n in get_siswa_aktif()
+                                    if kata_cari_siswa.casefold() in n.casefold()
+                                })
+                                if not cocok_nama:
+                                    st.info("Tidak ada siswa aktif dengan nama tersebut.")
+                                elif len(cocok_nama) == 1:
+                                    nama_siswa_laporan = cocok_nama[0]
+                                else:
+                                    nama_siswa_laporan = st.selectbox(
+                                        "Ada beberapa nama yang cocok, pilih salah satu:",
+                                        ["— Pilih siswa —"] + cocok_nama[:8],
+                                        key=f"pilih_cocok_laporan_736_{kata_cari_siswa.casefold()}"
                                     )
-                                )
-                            if lampiran_portofolio:
-                                with st.expander(f"📷 Foto/lampiran jawaban {nama_siswa_laporan}", expanded=True):
-                                    for lamp in lampiran_portofolio:
-                                        tampilkan_media_url(
-                                            lamp.get("URL_Drive", ""),
-                                            lamp.get("Mime_Type", ""),
-                                            lamp.get("Nama_File", "Lampiran")
+                                    if len(cocok_nama) > 8:
+                                        st.caption("Hanya 8 nama pertama yang ditampilkan. Ketik nama lebih lengkap untuk mempersempit.")
+                        if nama_siswa_laporan != "— Pilih siswa —":
+                            semua_tugas_laporan = [x for x in get_student_tasks() if _tugas_milik_tutor_login(x)]
+                            semua_jawaban_laporan = baca_jawaban_tergabung(get_worksheet("DB_Jawaban_Siswa"))
+                            semua_nilai_laporan = baca_nilai_tugas_terpadu()
+                            tampilkan_laporan_perkembangan(
+                                nama_siswa_laporan, semua_tugas_laporan,
+                                semua_jawaban_laporan, semua_nilai_laporan
+                            )
+                            tugas_siswa_laporan = [
+                                x for x in semua_tugas_laporan
+                                if str(x.get("Nama_Siswa", "")).strip().casefold() == nama_siswa_laporan.strip().casefold()
+                                and not adalah_materi(x)
+                            ]
+                            # Tampilkan foto/PDF hasil mandiri pada Portofolio, dengan relasi ID tugas + ID siswa.
+                            if tugas_siswa_laporan:
+                                lampiran_portofolio = []
+                                for tugas_laporan in tugas_siswa_laporan:
+                                    lampiran_portofolio.extend(
+                                        baca_lampiran_jawaban(
+                                            tugas_laporan.get("ID_Tugas", ""),
+                                            tugas_laporan.get("ID_Siswa", ""),
+                                            refresh=True
                                         )
-                        if tugas_siswa_laporan:
-                            siswa_ids_laporan = {
-                                str(x.get("ID_Siswa", "")).strip() for x in tugas_siswa_laporan
-                                if str(x.get("ID_Siswa", "")).strip()
-                            }
-                            nilai_map_laporan = {
-                                kunci_nilai_penugasan(x): x.get("Nilai")
-                                for x in semua_nilai_laporan
-                                if kunci_nilai_penugasan(x)[0]
-                                and (not siswa_ids_laporan or kunci_nilai_penugasan(x)[1] in siswa_ids_laporan)
-                            }
-                            _peta_pel_laporan = hitung_pelanggaran_fokus()
-                            _sudah_kirim_laporan = {
-                                (str(j.get("ID_Tugas", "")).strip(), str(j.get("ID_Siswa", "")).strip())
-                                for j in semua_jawaban_laporan
-                            }
+                                    )
+                                if lampiran_portofolio:
+                                    with st.expander(f"📷 Foto/lampiran jawaban {nama_siswa_laporan}", expanded=True):
+                                        for lamp in lampiran_portofolio:
+                                            tampilkan_media_url(
+                                                lamp.get("URL_Drive", ""),
+                                                lamp.get("Mime_Type", ""),
+                                                lamp.get("Nama_File", "Lampiran")
+                                            )
+                            if tugas_siswa_laporan:
+                                siswa_ids_laporan = {
+                                    str(x.get("ID_Siswa", "")).strip() for x in tugas_siswa_laporan
+                                    if str(x.get("ID_Siswa", "")).strip()
+                                }
+                                nilai_map_laporan = {
+                                    kunci_nilai_penugasan(x): x.get("Nilai")
+                                    for x in semua_nilai_laporan
+                                    if kunci_nilai_penugasan(x)[0]
+                                    and (not siswa_ids_laporan or kunci_nilai_penugasan(x)[1] in siswa_ids_laporan)
+                                }
+                                _peta_pel_laporan = hitung_pelanggaran_fokus()
+                                _sudah_kirim_laporan = {
+                                    (str(j.get("ID_Tugas", "")).strip(), str(j.get("ID_Siswa", "")).strip())
+                                    for j in semua_jawaban_laporan
+                                }
 
-                            def _teks_pel_laporan(t):
-                                kunci_t = (str(t.get("ID_Tugas", "")).strip(), str(t.get("ID_Siswa", "")).strip())
-                                if kunci_t in _peta_pel_laporan:
-                                    return teks_pelanggaran(_peta_pel_laporan[kunci_t])
-                                return teks_pelanggaran(0) if kunci_t in _sudah_kirim_laporan else "-"
+                                def _teks_pel_laporan(t):
+                                    kunci_t = (str(t.get("ID_Tugas", "")).strip(), str(t.get("ID_Siswa", "")).strip())
+                                    if kunci_t in _peta_pel_laporan:
+                                        return teks_pelanggaran(_peta_pel_laporan[kunci_t])
+                                    return teks_pelanggaran(0) if kunci_t in _sudah_kirim_laporan else "-"
 
-                            st.dataframe(pd.DataFrame([
-                                {
-                                    "Mapel": x.get("Mapel", ""),
-                                    "Tugas": x.get("Judul_Tugas", ""),
-                                    "Kategori": "PR" if adalah_pr(x) else "Tugas sesi",
-                                    "Nilai akhir": nilai_map_laporan.get(
-                                        (str(x.get("ID_Tugas", "")).strip(), str(x.get("ID_Siswa", "")).strip()),
-                                        "Belum terbit"
-                                    ),
-                                    "Pelanggaran (keluar tab)": _teks_pel_laporan(x)
-                                } for x in tugas_siswa_laporan
-                            ]), use_container_width=True, hide_index=True)
-                            # FITUR BARU: soal yang diberikan ke siswa ini
-                            tampilkan_pilih_soal_portofolio(nama_siswa_laporan, tugas_siswa_laporan)
-                except Exception as exc:
-                    st.warning(f"Ringkasan perkembangan belum dapat dimuat: {exc}")
+                                st.dataframe(pd.DataFrame([
+                                    {
+                                        "Mapel": x.get("Mapel", ""),
+                                        "Tugas": x.get("Judul_Tugas", ""),
+                                        "Kategori": "PR" if adalah_pr(x) else "Tugas sesi",
+                                        "Nilai akhir": nilai_map_laporan.get(
+                                            (str(x.get("ID_Tugas", "")).strip(), str(x.get("ID_Siswa", "")).strip()),
+                                            "Belum terbit"
+                                        ),
+                                        "Pelanggaran (keluar tab)": _teks_pel_laporan(x)
+                                    } for x in tugas_siswa_laporan
+                                ]), use_container_width=True, hide_index=True)
+                                # FITUR BARU: soal yang diberikan ke siswa ini
+                                tampilkan_pilih_soal_portofolio(nama_siswa_laporan, tugas_siswa_laporan)
+                                st.markdown("#### 🛠️ Kelola tugas siswa ini")
+                                tampilkan_kelola_tugas_siswa(nama_siswa_laporan, tutor_id_portofolio)
+                    except Exception as exc:
+                        st.warning(f"Ringkasan perkembangan belum dapat dimuat: {exc}")
 
-                st.markdown("---")
-                try:
-                    ws_jawaban = get_worksheet("DB_Jawaban_Siswa")
-                    jawaban_records = baca_jawaban_tergabung(ws_jawaban, segarkan=False)
-                except gspread.WorksheetNotFound:
-                    jawaban_records = []
+                elif _bagian == "📥 Perlu diperiksa":
+                    try:
+                        ws_jawaban = get_worksheet("DB_Jawaban_Siswa")
+                        jawaban_records = baca_jawaban_tergabung(ws_jawaban, segarkan=False)
+                    except gspread.WorksheetNotFound:
+                        jawaban_records = []
 
-                tampilkan_peringatan_fokus(
-                    st.session_state.get("tutor_id", ""), st.session_state.get("tutor_nama", "")
-                )
-                tampilkan_panel_offline_tutor(
-                    st.session_state.get("tutor_id", ""), st.session_state.get("tutor_nama", ""),
-                    get_student_tasks(), jawaban_records
-                )
-                st.subheader("Jawaban yang menunggu pemeriksaan")
-                tutor_id_login = str(st.session_state.get("tutor_id", "")).strip()
-                daftar_tugas_review = get_student_tasks()
-                peta_tugas_review = {str(t.get("ID_Tugas", "")).strip(): t for t in daftar_tugas_review}
-                menunggu = []
-                for jawaban in jawaban_records:
-                    if "menunggu" not in str(jawaban.get("Status", "")).casefold():
-                        continue
-                    tugas_review = peta_tugas_review.get(str(jawaban.get("ID_Tugas", "")).strip(), {})
-                    if tugas_milik_tutor(tugas_review, tutor_id_login):
-                        menunggu.append(jawaban)
-                try:
-                    info_tgs = {str(t.get("ID_Tugas", "")).strip(): t for t in get_student_tasks()}
-                except Exception:
-                    info_tgs = {}
-                opsi_jwb = {f"{x.get('ID_Tugas', '')}|{x.get('ID_Siswa', '')}": x for x in menunggu}
-                kunci_terpilih = st.session_state.get("_periksa_terpilih", "")
-                item = opsi_jwb.get(kunci_terpilih)
-                if kunci_terpilih and item is None:
-                    st.session_state.pop("_periksa_terpilih", None)  # sudah dinilai atau tidak ada lagi
-                if item is None:
-                    tampilkan_daftar_pemeriksaan(
+                    tampilkan_peringatan_fokus(
                         st.session_state.get("tutor_id", ""), st.session_state.get("tutor_nama", "")
                     )
-                else:
-                    tg_item = info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {})
-                    nama_tampil_item = str(item.get("Nama_Siswa", "")).strip()
-                    if not nama_tampil_item or nama_tampil_item == str(item.get("ID_Siswa", "")).strip():
-                        nama_tampil_item = str(tg_item.get("Nama_Siswa", "")).strip() or str(item.get("ID_Siswa", ""))
-                    st.markdown(
-                        f"### 📝 Sedang diperiksa: {nama_tampil_item} · "
-                        f"{tg_item.get('Mapel', '')} — {tg_item.get('Judul_Tugas', '')}"
+                    tampilkan_panel_offline_tutor(
+                        st.session_state.get("tutor_id", ""), st.session_state.get("tutor_nama", ""),
+                        get_student_tasks(), jawaban_records
                     )
+                    st.subheader("Jawaban yang menunggu pemeriksaan")
+                    tutor_id_login = str(st.session_state.get("tutor_id", "")).strip()
+                    daftar_tugas_review = get_student_tasks()
+                    peta_tugas_review = {str(t.get("ID_Tugas", "")).strip(): t for t in daftar_tugas_review}
+                    menunggu = []
+                    for jawaban in jawaban_records:
+                        if "menunggu" not in str(jawaban.get("Status", "")).casefold():
+                            continue
+                        tugas_review = peta_tugas_review.get(str(jawaban.get("ID_Tugas", "")).strip(), {})
+                        if tugas_milik_tutor(tugas_review, tutor_id_login):
+                            menunggu.append(jawaban)
                     try:
-                        if sesi_kedaluwarsa_tugas(item.get("ID_Siswa", ""), item.get("ID_Tugas", "")):
-                            st.caption("⏰ Jawaban ini terkirim otomatis karena waktu pengerjaan habis.")
+                        info_tgs = {str(t.get("ID_Tugas", "")).strip(): t for t in get_student_tasks()}
                     except Exception:
-                        pass
-                    if st.button("← Kembali ke daftar", key="periksa_kembali"):
-                        st.session_state.pop("_periksa_terpilih", None)
-                        st.rerun()
-                if item is not None:
-                    st.write(f"**Siswa:** {nama_tampil_item}")
-                    _jml_pelanggaran_item = hitung_pelanggaran_fokus().get(
-                        (str(item.get("ID_Tugas", "")).strip(), str(item.get("ID_Siswa", "")).strip()), 0
-                    )
-                    if _jml_pelanggaran_item:
-                        st.warning(f"🚨 Pelanggaran: siswa keluar dari tab/halaman {teks_pelanggaran(_jml_pelanggaran_item)} saat mengerjakan.")
+                        info_tgs = {}
+                    opsi_jwb = {f"{x.get('ID_Tugas', '')}|{x.get('ID_Siswa', '')}": x for x in menunggu}
+                    kunci_terpilih = st.session_state.get("_periksa_terpilih", "")
+                    item = opsi_jwb.get(kunci_terpilih)
+                    if kunci_terpilih and item is None:
+                        st.session_state.pop("_periksa_terpilih", None)  # sudah dinilai atau tidak ada lagi
+                    if item is None:
+                        tampilkan_daftar_pemeriksaan(
+                            st.session_state.get("tutor_id", ""), st.session_state.get("tutor_nama", "")
+                        )
                     else:
-                        st.caption("Pelanggaran keluar tab: 0 kali.")
-                    # FITUR BARU: soal yang dikirim ke siswa ikut muncul saat menilai
-                    tampilkan_soal_tugas_untuk_tutor(
-                        info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {}), expanded=True
-                    )
-                    lampiran_item = baca_lampiran_jawaban(
-                            item.get("ID_Tugas", ""), item.get("ID_Siswa", "")
+                        tg_item = info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {})
+                        nama_tampil_item = str(item.get("Nama_Siswa", "")).strip()
+                        if not nama_tampil_item or nama_tampil_item == str(item.get("ID_Siswa", "")).strip():
+                            nama_tampil_item = str(tg_item.get("Nama_Siswa", "")).strip() or str(item.get("ID_Siswa", ""))
+                        st.markdown(
+                            f"### 📝 Sedang diperiksa: {nama_tampil_item} · "
+                            f"{tg_item.get('Mapel', '')} — {tg_item.get('Judul_Tugas', '')}"
                         )
-                    if lampiran_item:
-                        st.markdown("**📎 Lampiran jawaban siswa:**")
-                        for lamp in lampiran_item:
-                            tampilkan_media_url(
-                                lamp.get("URL_Drive", ""),
-                                lamp.get("Mime_Type", ""),
-                                lamp.get("Nama_File", "Lampiran")
+                        try:
+                            if sesi_kedaluwarsa_tugas(item.get("ID_Siswa", ""), item.get("ID_Tugas", "")):
+                                st.caption("⏰ Jawaban ini terkirim otomatis karena waktu pengerjaan habis.")
+                        except Exception:
+                            pass
+                        if st.button("← Kembali ke daftar", key="periksa_kembali"):
+                            st.session_state.pop("_periksa_terpilih", None)
+                            st.rerun()
+                    if item is not None:
+                        st.write(f"**Siswa:** {nama_tampil_item}")
+                        _jml_pelanggaran_item = hitung_pelanggaran_fokus().get(
+                            (str(item.get("ID_Tugas", "")).strip(), str(item.get("ID_Siswa", "")).strip()), 0
+                        )
+                        if _jml_pelanggaran_item:
+                            st.warning(f"🚨 Pelanggaran: siswa keluar dari tab/halaman {teks_pelanggaran(_jml_pelanggaran_item)} saat mengerjakan.")
+                        else:
+                            st.caption("Pelanggaran keluar tab: 0 kali.")
+                        # FITUR BARU: soal yang dikirim ke siswa ikut muncul saat menilai
+                        tampilkan_soal_tugas_untuk_tutor(
+                            info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {}), expanded=True
+                        )
+                        lampiran_item = baca_lampiran_jawaban(
+                                item.get("ID_Tugas", ""), item.get("ID_Siswa", "")
                             )
-                    else:
-                        st.caption("Tidak ada lampiran foto/PDF pada pengiriman ini.")
-                    tampilkan_koreksi_tutor(item.get("ID_Tugas", ""), item.get("ID_Siswa", ""))
-                    try:
-                        jawaban_dict = json.loads(item.get("Jawaban_JSON", "{}"))
-                    except (ValueError, TypeError):
-                        jawaban_dict = {}
-                    st.write("**Jawaban siswa:**")
-                    _tampilkan_jawaban_per_soal(
-                        info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {}), jawaban_dict
-                    )
-                    tugas_terpilih = info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {})
-                    # Metadata mode di elemen pertama Soal_JSON harus dibuang agar nomor soal tidak bergeser.
-                    soal_untuk_nilai, _mode_review = buka_soal_dan_mode(
-                        tugas_terpilih.get("Soal_JSON", ""), tugas_terpilih.get("Jenis_Tugas", "")
-                    )
-                    hasil_otomatis = hitung_nilai_objektif(soal_untuk_nilai, jawaban_dict) if soal_untuk_nilai else {
-                        "skor_objektif": None, "jumlah_objektif": 0,
-                        "jumlah_benar_penuh": 0, "soal_manual": [], "rincian": []
-                    }
-                    hasil_sementara = hitung_nilai_sementara(soal_untuk_nilai, jawaban_dict) if soal_untuk_nilai else {
-                        "nilai_sementara": None, "essay": [], "soal_manual": [], "siap_disetujui": False
-                    }
-                    semua_objektif = bool(soal_untuk_nilai) and hasil_otomatis["jumlah_objektif"] == len(soal_untuk_nilai)
-                    if hasil_otomatis["skor_objektif"] is not None:
-                        st.markdown("**Hasil pemeriksaan otomatis (khusus soal objektif):**")
-                        st.metric("Skor objektif", f'{hasil_otomatis["skor_objektif"]:.2f}/100')
-                        st.caption(
-                            f'{hasil_otomatis["jumlah_benar_penuh"]} soal benar penuh dari '
-                            f'{hasil_otomatis["jumlah_objektif"]} soal objektif.'
-                        )
-                    if hasil_otomatis["soal_manual"]:
-                        st.info(
-                            "Soal nomor " + ", ".join(map(str, hasil_otomatis["soal_manual"])) +
-                            " perlu diperiksa manual. Nilai akhir tetap ditentukan tutor."
-                        )
-                    elif not soal_untuk_nilai:
-                        st.warning("Data soal/kunci tidak tersedia pada tugas ini. Penilaian dilakukan manual.")
-
-                    if hasil_sementara.get("nilai_sementara") is not None and hasil_sementara.get("soal_manual"):
-                        st.caption(
-                            f'Skor sementara dari soal objektif: {hasil_sementara["nilai_sementara"]:.2f}/100. '
-                            "Soal essay/isian dinilai tutor pada form di bawah."
-                        )
-                    nilai_awal = int(round(hasil_sementara.get("nilai_sementara") or hasil_otomatis["skor_objektif"] or 1))
-                    key_penilaian = f"{item.get('ID_Tugas')}_{item.get('ID_Siswa')}"
-                    with st.form(f"form_penilaian_jawaban_{key_penilaian}"):
-                        st.caption("Skor otomatis memakai bobot yang ditentukan tutor. Soal yang belum dapat dinilai otomatis harus diberi skor manual.")
-                        nilai_manual_per_soal = {}
-                        konfirmasi_manual_per_soal = {}
-                        for nomor_manual in hasil_sementara.get("soal_manual", []):
-                            soal_manual = soal_untuk_nilai[nomor_manual - 1] if 0 < nomor_manual <= len(soal_untuk_nilai) else {}
-                            st.markdown(f"**Penilaian manual nomor {nomor_manual}** · Bobot {soal_manual.get('Bobot', 1)}")
-                            nilai_manual_per_soal[nomor_manual] = st.number_input(
-                                f"Skor soal {nomor_manual} (0–100)", min_value=0, max_value=100, value=0,
-                                key=f"nilai_manual_{key_penilaian}_{nomor_manual}"
-                            )
-                            konfirmasi_manual_per_soal[nomor_manual] = st.checkbox(
-                                f"Saya sudah memeriksa soal nomor {nomor_manual}",
-                                key=f"konfirmasi_manual_{key_penilaian}_{nomor_manual}"
-                            )
-                        nilai_berbobot = hitung_nilai_akhir_berbobot(
-                            soal_untuk_nilai, hasil_sementara, nilai_manual_per_soal
-                        ) if soal_untuk_nilai else None
-                        if nilai_berbobot is not None:
-                            st.metric("Nilai akhir berdasarkan bobot tutor", f"{nilai_berbobot:.2f}/100")
-                            nilai_awal = int(round(nilai_berbobot))
-                        elif hasil_sementara.get("soal_manual"):
-                            st.warning("Lengkapi pemeriksaan manual setiap soal agar nilai berbobot dapat dihitung.")
-                        nilai = st.number_input("Nilai akhir (1–100):", min_value=1, max_value=100, value=max(1, min(100, nilai_awal)))
-                        catatan = st.text_area("💬 Komentar tutor untuk tugas ini:", key=f"komentar_tugas_{key_penilaian}")
-                        persetujuan = st.checkbox("Saya sudah memeriksa hasil dan menyetujui penerbitan nilai akhir.")
-                        # Tombol tetap mengirim nilai checkbox; validasi dilakukan setelah submit.
-                        simpan_nilai = st.form_submit_button("Setujui dan Terbitkan Nilai")
-                        if simpan_nilai:
-                            tugas_target = info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {})
-                            tutor_id_sekarang = str(st.session_state.get("tutor_id", "")).strip()
-                            izin_menilai = tugas_milik_tutor(tugas_target, tutor_id_sekarang)
-                            if not izin_menilai:
-                                st.error("Penerbitan ditolak. Hanya tutor pemberi tugas yang dapat menerbitkan nilai.")
-                            elif any(not sudah for sudah in konfirmasi_manual_per_soal.values()):
-                                st.warning("Periksa dan konfirmasi semua soal yang memerlukan penilaian manual.")
-                            elif nilai_berbobot is None and soal_untuk_nilai:
-                                st.warning("Nilai berbobot belum dapat dihitung. Periksa bobot dan skor setiap soal.")
-                            elif not persetujuan:
-                                st.warning("Centang persetujuan tutor terlebih dahulu sebelum menerbitkan nilai.")
-                            elif not str(item.get("ID_Tugas", "")).strip() or not str(item.get("ID_Siswa", "")).strip():
-                                st.error("ID penugasan atau ID siswa kosong. Nilai tidak diterbitkan untuk mencegah salah relasi.")
-                            else:
-                                ws_nilai = get_nilai_tugas_worksheet()
-                                id_tugas_target = str(item.get("ID_Tugas", "")).strip()
-                                id_siswa_target = str(item.get("ID_Siswa", "")).strip()
-                                nilai_baru_diterbitkan = False
-                                nilai_terbit_ada = next((
-                                    r for r in baca_nilai_tugas_terpadu(refresh=True)
-                                    if kunci_nilai_penugasan(r) == (id_tugas_target, id_siswa_target)
-                                ), None)
-                                if nilai_terbit_ada:
-                                    st.info(
-                                        f"Nilai untuk penugasan ini sudah diterbitkan "
-                                        f"(ID nilai: {nilai_terbit_ada.get('ID_Nilai', '-')}). "
-                                        "Sistem tidak membuat nilai kedua untuk siswa dan tugas yang sama."
-                                    )
-                                else:
-                                    nilai_aman = max(1, min(100, int(round(float(nilai)))))
-                                    ws_nilai.append_row([
-                                        "NIL-" + uuid.uuid4().hex[:10].upper(),
-                                        id_tugas_target,
-                                        id_siswa_target,
-                                        str(st.session_state.get("tutor_id", "")).strip(),
-                                        nilai_aman,
-                                        100,
-                                        str(catatan or ""),
-                                        waktu_lokal().strftime("%Y-%m-%d %H:%M:%S")
-                                    ], value_input_option="RAW")
-                                    _baca_values_cache.clear()
-                                    nilai_baru_diterbitkan = True
-                                # Catat persetujuan secara idempotent; tidak membuat baris kedua untuk ID_Jawaban yang sama.
-                                catat_persetujuan_nilai(
-                                    item.get("ID_Jawaban"), item.get("ID_Tugas"),
-                                    item.get("ID_Siswa"), hasil_sementara.get("nilai_sementara"),
-                                    nilai, st.session_state.tutor_nama, catatan
+                        if lampiran_item:
+                            st.markdown("**📎 Lampiran jawaban siswa:**")
+                            for lamp in lampiran_item:
+                                tampilkan_media_url(
+                                    lamp.get("URL_Drive", ""),
+                                    lamp.get("Mime_Type", ""),
+                                    lamp.get("Nama_File", "Lampiran")
                                 )
-                                # Tandai seluruh baris soal pada penugasan/siswa sebagai sudah dinilai.
-                                all_rows = baca_records_aman(ws_jawaban)
-                                pembaruan = [
-                                    {"range": f"F{row['_baris']}", "values": [["Sudah Dinilai"]]}
-                                    for row in all_rows
-                                    if str(row.get("ID_Penugasan", "")) == str(item.get("ID_Tugas", ""))
-                                    and str(row.get("ID_Siswa", "")) == str(item.get("ID_Siswa", ""))
-                                ]
-                                if pembaruan:
-                                    ws_jawaban.batch_update(pembaruan, value_input_option="RAW")
-                                if nilai_baru_diterbitkan:
-                                    st.success("Satu nilai akhir berbobot berhasil diterbitkan untuk siswa dan penugasan ini.")
+                        else:
+                            st.caption("Tidak ada lampiran foto/PDF pada pengiriman ini.")
+                        tampilkan_koreksi_tutor(item.get("ID_Tugas", ""), item.get("ID_Siswa", ""))
+                        try:
+                            jawaban_dict = json.loads(item.get("Jawaban_JSON", "{}"))
+                        except (ValueError, TypeError):
+                            jawaban_dict = {}
+                        st.write("**Jawaban siswa:**")
+                        _tampilkan_jawaban_per_soal(
+                            info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {}), jawaban_dict
+                        )
+                        tugas_terpilih = info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {})
+                        # Metadata mode di elemen pertama Soal_JSON harus dibuang agar nomor soal tidak bergeser.
+                        soal_untuk_nilai, _mode_review = buka_soal_dan_mode(
+                            tugas_terpilih.get("Soal_JSON", ""), tugas_terpilih.get("Jenis_Tugas", "")
+                        )
+                        hasil_otomatis = hitung_nilai_objektif(soal_untuk_nilai, jawaban_dict) if soal_untuk_nilai else {
+                            "skor_objektif": None, "jumlah_objektif": 0,
+                            "jumlah_benar_penuh": 0, "soal_manual": [], "rincian": []
+                        }
+                        hasil_sementara = hitung_nilai_sementara(soal_untuk_nilai, jawaban_dict) if soal_untuk_nilai else {
+                            "nilai_sementara": None, "essay": [], "soal_manual": [], "siap_disetujui": False
+                        }
+                        semua_objektif = bool(soal_untuk_nilai) and hasil_otomatis["jumlah_objektif"] == len(soal_untuk_nilai)
+                        if hasil_otomatis["skor_objektif"] is not None:
+                            st.markdown("**Hasil pemeriksaan otomatis (khusus soal objektif):**")
+                            st.metric("Skor objektif", f'{hasil_otomatis["skor_objektif"]:.2f}/100')
+                            st.caption(
+                                f'{hasil_otomatis["jumlah_benar_penuh"]} soal benar penuh dari '
+                                f'{hasil_otomatis["jumlah_objektif"]} soal objektif.'
+                            )
+                        if hasil_otomatis["soal_manual"]:
+                            st.info(
+                                "Soal nomor " + ", ".join(map(str, hasil_otomatis["soal_manual"])) +
+                                " perlu diperiksa manual. Nilai akhir tetap ditentukan tutor."
+                            )
+                        elif not soal_untuk_nilai:
+                            st.warning("Data soal/kunci tidak tersedia pada tugas ini. Penilaian dilakukan manual.")
+
+                        if hasil_sementara.get("nilai_sementara") is not None and hasil_sementara.get("soal_manual"):
+                            st.caption(
+                                f'Skor sementara dari soal objektif: {hasil_sementara["nilai_sementara"]:.2f}/100. '
+                                "Soal essay/isian dinilai tutor pada form di bawah."
+                            )
+                        nilai_awal = int(round(hasil_sementara.get("nilai_sementara") or hasil_otomatis["skor_objektif"] or 1))
+                        key_penilaian = f"{item.get('ID_Tugas')}_{item.get('ID_Siswa')}"
+                        with st.form(f"form_penilaian_jawaban_{key_penilaian}"):
+                            st.caption("Skor otomatis memakai bobot yang ditentukan tutor. Soal yang belum dapat dinilai otomatis harus diberi skor manual.")
+                            nilai_manual_per_soal = {}
+                            konfirmasi_manual_per_soal = {}
+                            for nomor_manual in hasil_sementara.get("soal_manual", []):
+                                soal_manual = soal_untuk_nilai[nomor_manual - 1] if 0 < nomor_manual <= len(soal_untuk_nilai) else {}
+                                st.markdown(f"**Penilaian manual nomor {nomor_manual}** · Bobot {soal_manual.get('Bobot', 1)}")
+                                nilai_manual_per_soal[nomor_manual] = st.number_input(
+                                    f"Skor soal {nomor_manual} (0–100)", min_value=0, max_value=100, value=0,
+                                    key=f"nilai_manual_{key_penilaian}_{nomor_manual}"
+                                )
+                                konfirmasi_manual_per_soal[nomor_manual] = st.checkbox(
+                                    f"Saya sudah memeriksa soal nomor {nomor_manual}",
+                                    key=f"konfirmasi_manual_{key_penilaian}_{nomor_manual}"
+                                )
+                            nilai_berbobot = hitung_nilai_akhir_berbobot(
+                                soal_untuk_nilai, hasil_sementara, nilai_manual_per_soal
+                            ) if soal_untuk_nilai else None
+                            if nilai_berbobot is not None:
+                                st.metric("Nilai akhir berdasarkan bobot tutor", f"{nilai_berbobot:.2f}/100")
+                                nilai_awal = int(round(nilai_berbobot))
+                            elif hasil_sementara.get("soal_manual"):
+                                st.warning("Lengkapi pemeriksaan manual setiap soal agar nilai berbobot dapat dihitung.")
+                            nilai = st.number_input("Nilai akhir (1–100):", min_value=1, max_value=100, value=max(1, min(100, nilai_awal)))
+                            catatan = st.text_area("💬 Komentar tutor untuk tugas ini:", key=f"komentar_tugas_{key_penilaian}")
+                            persetujuan = st.checkbox("Saya sudah memeriksa hasil dan menyetujui penerbitan nilai akhir.")
+                            # Tombol tetap mengirim nilai checkbox; validasi dilakukan setelah submit.
+                            simpan_nilai = st.form_submit_button("Setujui dan Terbitkan Nilai")
+                            if simpan_nilai:
+                                tugas_target = info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {})
+                                tutor_id_sekarang = str(st.session_state.get("tutor_id", "")).strip()
+                                izin_menilai = tugas_milik_tutor(tugas_target, tutor_id_sekarang)
+                                if not izin_menilai:
+                                    st.error("Penerbitan ditolak. Hanya tutor pemberi tugas yang dapat menerbitkan nilai.")
+                                elif any(not sudah for sudah in konfirmasi_manual_per_soal.values()):
+                                    st.warning("Periksa dan konfirmasi semua soal yang memerlukan penilaian manual.")
+                                elif nilai_berbobot is None and soal_untuk_nilai:
+                                    st.warning("Nilai berbobot belum dapat dihitung. Periksa bobot dan skor setiap soal.")
+                                elif not persetujuan:
+                                    st.warning("Centang persetujuan tutor terlebih dahulu sebelum menerbitkan nilai.")
+                                elif not str(item.get("ID_Tugas", "")).strip() or not str(item.get("ID_Siswa", "")).strip():
+                                    st.error("ID penugasan atau ID siswa kosong. Nilai tidak diterbitkan untuk mencegah salah relasi.")
                                 else:
-                                    st.info("Nilai untuk pasangan siswa dan penugasan ini sudah ada; tidak dibuat nilai duplikat.")
-                                st.rerun()
+                                    ws_nilai = get_nilai_tugas_worksheet()
+                                    id_tugas_target = str(item.get("ID_Tugas", "")).strip()
+                                    id_siswa_target = str(item.get("ID_Siswa", "")).strip()
+                                    nilai_baru_diterbitkan = False
+                                    nilai_terbit_ada = next((
+                                        r for r in baca_nilai_tugas_terpadu(refresh=True)
+                                        if kunci_nilai_penugasan(r) == (id_tugas_target, id_siswa_target)
+                                    ), None)
+                                    if nilai_terbit_ada:
+                                        st.info(
+                                            f"Nilai untuk penugasan ini sudah diterbitkan "
+                                            f"(ID nilai: {nilai_terbit_ada.get('ID_Nilai', '-')}). "
+                                            "Sistem tidak membuat nilai kedua untuk siswa dan tugas yang sama."
+                                        )
+                                    else:
+                                        nilai_aman = max(1, min(100, int(round(float(nilai)))))
+                                        ws_nilai.append_row([
+                                            "NIL-" + uuid.uuid4().hex[:10].upper(),
+                                            id_tugas_target,
+                                            id_siswa_target,
+                                            str(st.session_state.get("tutor_id", "")).strip(),
+                                            nilai_aman,
+                                            100,
+                                            str(catatan or ""),
+                                            waktu_lokal().strftime("%Y-%m-%d %H:%M:%S")
+                                        ], value_input_option="RAW")
+                                        _baca_values_cache.clear()
+                                        nilai_baru_diterbitkan = True
+                                    # Catat persetujuan secara idempotent; tidak membuat baris kedua untuk ID_Jawaban yang sama.
+                                    catat_persetujuan_nilai(
+                                        item.get("ID_Jawaban"), item.get("ID_Tugas"),
+                                        item.get("ID_Siswa"), hasil_sementara.get("nilai_sementara"),
+                                        nilai, st.session_state.tutor_nama, catatan
+                                    )
+                                    # Tandai seluruh baris soal pada penugasan/siswa sebagai sudah dinilai.
+                                    all_rows = baca_records_aman(ws_jawaban)
+                                    pembaruan = [
+                                        {"range": f"F{row['_baris']}", "values": [["Sudah Dinilai"]]}
+                                        for row in all_rows
+                                        if str(row.get("ID_Penugasan", "")) == str(item.get("ID_Tugas", ""))
+                                        and str(row.get("ID_Siswa", "")) == str(item.get("ID_Siswa", ""))
+                                    ]
+                                    if pembaruan:
+                                        ws_jawaban.batch_update(pembaruan, value_input_option="RAW")
+                                    if nilai_baru_diterbitkan:
+                                        st.success("Satu nilai akhir berbobot berhasil diterbitkan untuk siswa dan penugasan ini.")
+                                    else:
+                                        st.info("Nilai untuk pasangan siswa dan penugasan ini sudah ada; tidak dibuat nilai duplikat.")
+                                    st.rerun()
 
 
-                st.markdown("---")
-                with st.expander("✅ Nilai otomatis soal online: lihat benar/salah, kunci & pembahasan, atau koreksi", expanded=True):
+                elif _bagian == "✅ Nilai otomatis":
+                    st.subheader("✅ Nilai otomatis (soal online)")
+                    st.caption("Daftar anak yang nilainya langsung terbit. Pilih apa yang dilihat anak di akunnya, atau koreksi nilai.")
                     try:
+                        info_tgs = {str(t.get("ID_Tugas", "")).strip(): t for t in get_student_tasks()}
                         _tid_k = str(st.session_state.get("tutor_id", "")).strip()
                         _auto = [
                             r for r in baca_nilai_tugas_terpadu()
@@ -10330,57 +10337,88 @@ elif peran == "🔒 Pengajar / Tutor":
                             and tugas_milik_tutor(info_tgs.get(str(r.get("ID_Penugasan", "")).strip(), {}), _tid_k)
                         ]
                     except Exception as _e:
-                        _auto = []
+                        info_tgs, _auto = {}, []
                         st.warning(f"Daftar belum bisa dimuat: {_e}")
                     if not _auto:
                         st.caption("Belum ada nilai otomatis untuk tugas Anda.")
                     else:
                         _peta_k = {f"{r.get('ID_Penugasan')}|{r.get('ID_Siswa')}": r for r in _auto}
-                        _pilih_k = st.selectbox(
-                            "Pilih nilai:", list(_peta_k), key="koreksi_pilih",
-                            format_func=lambda k: f"{info_tgs.get(_peta_k[k].get('ID_Penugasan'), {}).get('Nama_Siswa', _peta_k[k].get('ID_Siswa'))} · "
-                                                  f"{info_tgs.get(_peta_k[k].get('ID_Penugasan'), {}).get('Judul_Tugas', _peta_k[k].get('ID_Penugasan'))} · nilai {_peta_k[k].get('Nilai')}")
-                        try:
-                            _r0 = _peta_k[_pilih_k]
-                            _tg0 = info_tgs.get(str(_r0.get("ID_Penugasan", "")).strip(), {})
-                            _jw0 = next((x for x in baca_jawaban_tergabung(get_answers_worksheet(), segarkan=True)
-                                         if x.get("ID_Tugas") == str(_r0.get("ID_Penugasan", "")).strip()
-                                         and x.get("ID_Siswa") == str(_r0.get("ID_Siswa", "")).strip()), None)
-                            if _jw0:
-                                st.markdown("**Rincian jawaban, kunci, dan pembahasan:**")
-                                _tampilkan_jawaban_per_soal(_tg0, _jw0.get("Jawaban", {}))
-                        except Exception as _e:
-                            st.caption(f"Rincian belum bisa dimuat ({_e.__class__.__name__}).")
-                        _nilai_k = st.number_input("Nilai baru (1–100):", 1, 100, int(float(_peta_k[_pilih_k].get("Nilai") or 1)), key="koreksi_nilai")
-                        _cat_k = st.text_input("Komentar tutor:", key="koreksi_catatan")
-                        if st.button("💾 Simpan koreksi", key="koreksi_simpan"):
-                            _r = _peta_k[_pilih_k]
-                            if koreksi_nilai_terbit(_r.get("ID_Penugasan"), _r.get("ID_Siswa"), _nilai_k, _cat_k, _tid_k):
-                                st.success("Nilai dikoreksi.")
+                        def _nama_k(k):
+                            tg = info_tgs.get(str(_peta_k[k].get("ID_Penugasan", "")).strip(), {})
+                            return tg.get("Nama_Siswa", _peta_k[k].get("ID_Siswa")), tg.get("Judul_Tugas", _peta_k[k].get("ID_Penugasan"))
+                        _cari_a = st.text_input("🔍 Cari nama anak atau tugas:", key="auto_cari").strip().casefold()
+                        _tampil_k = [k for k in _peta_k if not _cari_a or _cari_a in " ".join(map(str, _nama_k(k))).casefold()]
+                        st.dataframe(pd.DataFrame([
+                            {"Siswa": _nama_k(k)[0], "Tugas": _nama_k(k)[1], "Nilai": _peta_k[k].get("Nilai"),
+                             "Dilihat siswa": TINGKAT_TAMPIL[baca_tingkat_tampil(info_tgs.get(str(_peta_k[k].get("ID_Penugasan", "")).strip(), {}))]}
+                            for k in _tampil_k]), use_container_width=True, hide_index=True)
+                        _dipilih_a = st.multiselect("Pilih anak (boleh banyak):", _tampil_k, key="auto_pilih",
+                                                    format_func=lambda k: f"{_nama_k(k)[0]} · {_nama_k(k)[1]} · nilai {_peta_k[k].get('Nilai')}")
+                        _tingkat_a = st.radio("Anak melihat:", list(TINGKAT_TAMPIL), format_func=lambda k: TINGKAT_TAMPIL[k], key="auto_tingkat")
+                        if st.button(f"💾 Terapkan ke {len(_dipilih_a)} anak", disabled=not _dipilih_a, key="auto_terapkan"):
+                            _ws_t = get_worksheet("Tugas_Sesi_Siswa_v2")
+                            _ok, _gagal = 0, []
+                            for k in _dipilih_a:
+                                try:
+                                    if set_tampil_kunci(_ws_t, str(_peta_k[k].get("ID_Penugasan", "")).strip(), _tingkat_a):
+                                        _ok += 1
+                                    else:
+                                        _gagal.append(str(_nama_k(k)[0]))
+                                except Exception:
+                                    _gagal.append(str(_nama_k(k)[0]))
+                            if _ok:
+                                st.success(f"{_ok} anak diperbarui. Perubahan langsung terlihat di akun mereka.")
+                            if _gagal:
+                                st.error("Gagal untuk: " + ", ".join(_gagal))
+                            if _ok and not _gagal:
                                 st.rerun()
+                        with st.expander("✏️ Koreksi nilai / lihat rincian jawaban", expanded=False):
+                            _pilih_k = st.selectbox(
+                                "Pilih nilai:", list(_peta_k), key="koreksi_pilih",
+                                format_func=lambda k: f"{_nama_k(k)[0]} · {_nama_k(k)[1]} · nilai {_peta_k[k].get('Nilai')}")
+                            try:
+                                _r0 = _peta_k[_pilih_k]
+                                _tg0 = info_tgs.get(str(_r0.get("ID_Penugasan", "")).strip(), {})
+                                _jw0 = next((x for x in baca_jawaban_tergabung(get_answers_worksheet(), segarkan=True)
+                                             if x.get("ID_Tugas") == str(_r0.get("ID_Penugasan", "")).strip()
+                                             and x.get("ID_Siswa") == str(_r0.get("ID_Siswa", "")).strip()), None)
+                                if _jw0:
+                                    st.markdown("**Rincian jawaban, kunci, dan pembahasan:**")
+                                    _tampilkan_jawaban_per_soal(_tg0, _jw0.get("Jawaban", {}))
+                            except Exception as _e:
+                                st.caption(f"Rincian belum bisa dimuat ({_e.__class__.__name__}).")
+                            _nilai_k = st.number_input("Nilai baru (1–100):", 1, 100, int(float(_peta_k[_pilih_k].get("Nilai") or 1)), key="koreksi_nilai")
+                            _cat_k = st.text_input("Komentar tutor:", key="koreksi_catatan")
+                            if st.button("💾 Simpan koreksi", key="koreksi_simpan"):
+                                _r = _peta_k[_pilih_k]
+                                if koreksi_nilai_terbit(_r.get("ID_Penugasan"), _r.get("ID_Siswa"), _nilai_k, _cat_k, _tid_k):
+                                    st.success("Nilai dikoreksi.")
+                                    st.rerun()
+                                else:
+                                    st.error("Nilai tidak ditemukan.")
+                else:
+                    st.subheader("Rekap latihan lama")
+                    nama_portofolio = st.text_input("Cari nama siswa untuk melihat rekap:", key="nama_portofolio")
+                    if nama_portofolio:
+                        try:
+                            ws_r = get_worksheet("Riwayat_Latihan")
+                            data_rekap = []
+                            for r in baca_records_aman(ws_r):
+                                if str(r.get("Nama_Siswa", "")).strip().lower() == nama_portofolio.strip().lower():
+                                    data_rekap.append({
+                                        "Tanggal": str(r.get("Waktu_Selesai", ""))[:10],
+                                        "Mapel": r.get("Mapel"),
+                                        "Aktivitas": r.get("Topik_Kuis"),
+                                        "Skor": r.get("Skor"),
+                                        "Catatan": r.get("Detail_Salah")
+                                    })
+                            if data_rekap:
+                                st.dataframe(pd.DataFrame(data_rekap), use_container_width=True)
                             else:
-                                st.error("Nilai tidak ditemukan.")
-                st.subheader("Rekap latihan lama")
-                nama_portofolio = st.text_input("Cari nama siswa untuk melihat rekap:", key="nama_portofolio")
-                if nama_portofolio:
-                    try:
-                        ws_r = get_worksheet("Riwayat_Latihan")
-                        data_rekap = []
-                        for r in baca_records_aman(ws_r):
-                            if str(r.get("Nama_Siswa", "")).strip().lower() == nama_portofolio.strip().lower():
-                                data_rekap.append({
-                                    "Tanggal": str(r.get("Waktu_Selesai", ""))[:10],
-                                    "Mapel": r.get("Mapel"),
-                                    "Aktivitas": r.get("Topik_Kuis"),
-                                    "Skor": r.get("Skor"),
-                                    "Catatan": r.get("Detail_Salah")
-                                })
-                        if data_rekap:
-                            st.dataframe(pd.DataFrame(data_rekap), use_container_width=True)
-                        else:
-                            st.info("Belum ada rekap untuk siswa ini.")
-                    except Exception as e:
-                        st.info(f"Rekap belum tersedia: {e}")
+                                st.info("Belum ada rekap untuk siswa ini.")
+                        except Exception as e:
+                            st.info(f"Rekap belum tersedia: {e}")
+
 
         elif menu_tutor == "🕒 Kehadiran Siswa":
                 st.header("🕒 Kehadiran dan Waktu Belajar")
