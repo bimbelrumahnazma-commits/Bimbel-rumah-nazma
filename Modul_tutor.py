@@ -3185,7 +3185,9 @@ def ubah_status_soal_bank(daftar_kode, status_baru):
 
 
 def hapus_soal_bank_nonaktif(daftar_kode):
-    """Hapus permanen HANYA baris berstatus Nonaktif. Hapus dari bawah agar nomor baris tidak bergeser."""
+    """Hapus permanen HANYA baris berstatus Nonaktif. Hanya Owner. Hapus dari bawah agar nomor baris tidak bergeser."""
+    if not st.session_state.get("owner_logged_in"):
+        raise PermissionError("Hapus permanen hanya bisa dilakukan Owner.")
     ws = get_worksheet("Bank_Soal_Master")
     data = ws.get_all_values()
     h = [str(x).strip() for x in data[0]]
@@ -3265,11 +3267,14 @@ def tampilkan_pembersih_bank(tampil):
                     n = ubah_status_soal_bank(dipilih, "Aktif")
                     st.success(f"{n} soal dipulihkan.")
                     st.rerun()
-                yakin_h = st.checkbox("Saya yakin menghapus PERMANEN soal terpilih (tidak bisa dipulihkan).", key="bersih_yakin_hapus")
-                if c2.button("🗑️ Hapus permanen", disabled=not (dipilih and yakin_h), key="bersih_hapus"):
-                    n = hapus_soal_bank_nonaktif(dipilih)
-                    st.success(f"{n} soal dihapus.")
-                    st.rerun()
+                if st.session_state.get("owner_logged_in"):
+                    yakin_h = st.checkbox("Saya yakin menghapus PERMANEN soal terpilih (tidak bisa dipulihkan).", key="bersih_yakin_hapus")
+                    if c2.button("🗑️ Hapus permanen", disabled=not (dipilih and yakin_h), key="bersih_hapus"):
+                        n = hapus_soal_bank_nonaktif(dipilih)
+                        st.success(f"{n} soal dihapus.")
+                        st.rerun()
+                else:
+                    c2.caption("Hapus permanen hanya bisa dilakukan Owner.")
 
 
 def baca_jawaban_tergabung(ws, segarkan=False):
@@ -6425,7 +6430,58 @@ def koreksi_nilai_terbit(id_tugas, id_siswa, nilai_baru, catatan, tutor_id):
     return False
 
 
-def tampilkan_hasil_objektif_siswa(daftar_soal, jawaban, id_tugas=None, id_siswa=None):
+def _tampilkan_kunci_semua(daftar_soal):
+    st.markdown("**🔑 Kunci & pembahasan**")
+    for i, soal in enumerate(daftar_soal, 1):
+        kunci = rapikan_rumus(str(soal.get("Kunci", "") or "").strip()) or "-"
+        st.markdown(f"**{i}.** Kunci: {kunci}")
+        if str(soal.get("Pembahasan", "") or "").strip():
+            st.caption("📖 " + rapikan_rumus(soal.get("Pembahasan")))
+
+
+def _tampilkan_soal_dan_jawaban(daftar_soal, jawaban, hasil, tugas=None):
+    """Untuk belajar: tiap nomor menampilkan soal, pilihan, jawaban siswa, dan benar/salah. Tanpa kunci."""
+    poin = {int(x["nomor"]): float(x.get("poin", 0) or 0) for x in hasil.get("rincian", [])}
+    ada_lampiran = bool(tugas and tugas.get("File_Offline")) and any(
+        not str(x.get("Teks_Soal", "") or "").strip() for x in daftar_soal)
+    if ada_lampiran:
+        st.markdown("**📎 Soal / lampiran tugas**")
+        tampilkan_materi(tugas.get("File_Offline"))
+    st_w = {}
+    for i, soal in enumerate(daftar_soal, 1):
+        jw = jawaban.get(str(i), "") if isinstance(jawaban, dict) else ""
+        if isinstance(jw, dict):
+            jw_list = [f"{k}→{v}" for k, v in jw.items()]
+        elif isinstance(jw, list):
+            jw_list = [str(x) for x in jw]
+        else:
+            jw_list = [str(jw)] if str(jw).strip() else []
+        if i in poin:
+            ikon, ket = ("✅", "benar") if poin[i] >= 0.999 else (("🟡", "sebagian benar") if poin[i] > 0 else ("❌", "salah"))
+        else:
+            ikon, ket = "📝", "menunggu pemeriksaan tutor"
+        st.markdown(f"{ikon} **Nomor {i}** · {ket}")
+        teks = str(soal.get("Teks_Soal", "") or "").strip()
+        if teks:
+            tampil_soal_md(i, teks, st_w)
+        else:
+            st.markdown(f"**{i}. Lihat soal nomor {i} pada lampiran di atas.**")
+        opsi = soal.get("Opsi_List", [])
+        if isinstance(opsi, list) and opsi:
+            for h, o in zip("ABCDEFGH", opsi):
+                o = str(o)
+                dipilih = o in jw_list or h in jw_list
+                isi_opsi = o.strip() if re.fullmatch(r"[A-Ha-h][.)]?", o.strip()) else f"{h}. {rapikan_rumus(o)}"
+                st.markdown(("👉 " if dipilih else "&nbsp;&nbsp;&nbsp;&nbsp;") + isi_opsi)
+        st.caption("Jawabanmu: " + (rapikan_rumus(", ".join(jw_list)) if jw_list else "(kosong)"))
+        if baca_tampil_kunci(tugas):
+            st.markdown("🔑 **Kunci:** " + (rapikan_rumus(str(soal.get("Kunci", "") or "").strip()) or "-"))
+            if str(soal.get("Pembahasan", "") or "").strip():
+                st.markdown("📖 **Pembahasan:** " + rapikan_rumus(soal.get("Pembahasan")))
+        st.divider()
+
+
+def tampilkan_hasil_objektif_siswa(daftar_soal, jawaban, id_tugas=None, id_siswa=None, tugas=None, rinci=False):
     """Nilai + benar/salah per nomor untuk siswa. Kunci dan pembahasan TIDAK ditampilkan."""
     if id_tugas and id_siswa:
         try:
@@ -6442,6 +6498,11 @@ def tampilkan_hasil_objektif_siswa(daftar_soal, jawaban, id_tugas=None, id_siswa
     if not hasil.get("rincian"):
         return
     st.markdown("**📋 Hasil per soal**")
+    if rinci:
+        _tampilkan_soal_dan_jawaban(daftar_soal, jawaban, hasil, tugas)
+        if not baca_tampil_kunci(tugas):
+            st.caption("Kunci dan pembahasan akan dibahas bersama tutor.")
+        return
     baris = []
     for x in hasil["rincian"]:
         jw = jawaban.get(str(x["nomor"]), "")
@@ -6590,6 +6651,48 @@ def buka_soal_dan_mode(nilai_json, jenis_tugas=""):
     if mode not in (TASK_MODE_MATERI, TASK_MODE_ONLINE, TASK_MODE_UPLOAD, TASK_MODE_OFFLINE):
         mode = TASK_MODE_UPLOAD
     return data, mode
+
+
+def baca_tampil_kunci(t):
+    """True jika tutor mengizinkan siswa melihat kunci & pembahasan tugas ini."""
+    try:
+        data = json.loads(str((t or {}).get("Soal_JSON", "") or "[]"))
+    except (ValueError, TypeError):
+        return False
+    if isinstance(data, list) and data and isinstance(data[0], dict) and TASK_META_KEY in data[0]:
+        meta = data[0].get(TASK_META_KEY, {})
+        return bool(isinstance(meta, dict) and meta.get("tampil_kunci"))
+    return False
+
+
+def set_tampil_kunci(ws, id_tugas, nilai):
+    """Simpan bendera tampil_kunci di metadata Soal_JSON pada baris segar. Soal dan jawaban tidak berubah."""
+    data = ws.get_all_values()
+    headers = [str(h).strip() for h in data[0]] if data else []
+    if "ID_Tugas" not in headers or "Soal_JSON" not in headers:
+        return False
+    i_id, i_js = headers.index("ID_Tugas"), headers.index("Soal_JSON")
+    for row in data[1:]:
+        if i_id < len(row) and str(row[i_id]).strip() == str(id_tugas).strip():
+            try:
+                daftar = json.loads(row[i_js] if i_js < len(row) and row[i_js] else "[]")
+            except (ValueError, TypeError):
+                return False
+            if not isinstance(daftar, list) or not daftar:
+                return False
+            if isinstance(daftar[0], dict) and TASK_META_KEY in daftar[0]:
+                meta = daftar[0].get(TASK_META_KEY)
+                meta = meta if isinstance(meta, dict) else {}
+            else:
+                meta = {"mode": TASK_MODE_ONLINE}
+                daftar.insert(0, {TASK_META_KEY: meta})
+            meta["tampil_kunci"] = bool(nilai)
+            daftar[0] = {TASK_META_KEY: meta}
+            teks = json.dumps(daftar, ensure_ascii=False)
+            if len(teks) > BATAS_SEL_SHEETS + 4000:
+                raise ValueError("Data soal terlalu besar untuk diperbarui.")
+            return edit_tugas_terkirim(ws, id_tugas, {"Soal_JSON": teks})
+    return False
 
 
 def mode_tugas(t):
@@ -7212,6 +7315,8 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                 if not soal_dari_lampiran_awal:
                     try:
                         tampilkan_hasil_objektif_siswa(daftar_soal, old_answer, task_id, siswa_id)
+                        if baca_tampil_kunci(t):
+                            _tampilkan_kunci_semua(daftar_soal)
                     except Exception as _e:
                         st.caption(f"Rincian hasil belum bisa ditampilkan ({_e.__class__.__name__}). Tekan 🔄 Muat ulang data.")
                 if st.session_state.get(f"_galat_auto_{task_id}"):
@@ -7553,7 +7658,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "28-11-2026 · Paket soal, kartu tugas ramah anak v17"
+VERSI_KODE = "29-11-2026 · Kunci opsional untuk siswa, hapus permanen hanya Owner v19"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -7860,7 +7965,7 @@ if peran == "🎓 Siswa":
                                     _jw_n = json.loads(_a.get("Jawaban_JSON", "{}") or "{}")
                                     break
                             with st.expander("📋 Lihat benar/salah per soal", expanded=False):
-                                tampilkan_hasil_objektif_siswa(_soal_n, _jw_n)
+                                tampilkan_hasil_objektif_siswa(_soal_n, _jw_n, tugas=tg, rinci=True)
                     except Exception as _e:
                         st.caption(f"Rincian per soal belum bisa dimuat ({_e.__class__.__name__}).")
                     st.divider()
@@ -9587,6 +9692,27 @@ elif peran == "🔒 Pengajar / Tutor":
                                             st.error("Tugas tidak ditemukan di sheet.")
                                     except Exception as _e:
                                         st.error(f"Gagal menyimpan: {_e}")
+                        _tugas_kunci = [t for t in semua_tugas if "batal" not in str(t.get("Status_Tugas", "")).lower()
+                                        and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[0]
+                                        and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[1] == TASK_MODE_ONLINE]
+                        if _tugas_kunci:
+                            with st.expander("🔑 Tampilkan kunci & pembahasan ke siswa"):
+                                _peta_k = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in _tugas_kunci}
+                                _pilih_k = st.selectbox("Pilih tugas online:", list(_peta_k.keys()), key="pantau_kunci_pilih")
+                                _t_k = _peta_k[_pilih_k]
+                                _id_k = str(_t_k.get("ID_Tugas", ""))
+                                _skrg = baca_tampil_kunci(_t_k)
+                                st.caption("Saat ini: " + ("✅ kunci & pembahasan DITAMPILKAN ke siswa." if _skrg else "🔒 kunci & pembahasan DISEMBUNYIKAN dari siswa."))
+                                _nilai_k = st.checkbox("Tampilkan kunci & pembahasan ke siswa (setelah mereka mengirim jawaban)", value=_skrg, key=f"pantau_kunci_cek_{_id_k}")
+                                if st.button("💾 Simpan pilihan", key=f"pantau_kunci_simpan_{_id_k}", disabled=(_nilai_k == _skrg)):
+                                    try:
+                                        if set_tampil_kunci(get_worksheet("Tugas_Sesi_Siswa_v2"), _id_k, _nilai_k):
+                                            st.success("Tersimpan.")
+                                            st.rerun()
+                                        else:
+                                            st.error("Tugas tidak ditemukan atau datanya tidak bisa diperbarui.")
+                                    except Exception as _e:
+                                        st.error(f"Gagal menyimpan: {_e}")
                         if bisa_batal:
                             with st.expander("🚫 Batalkan tugas"):
                                 peta_batal = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {t.get('Jenis_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in bisa_batal}
@@ -10741,6 +10867,10 @@ elif peran == "👑 Pengelola / Owner (Mbak Fatimah)":
             st.markdown("---")
             st.subheader("📥 Tambah soal ke Bank Soal (otomatis rapi)")
             tampilkan_konverter_bank_soal("owner")
+            try:
+                tampilkan_pembersih_bank([x for x in baca_records_aman(get_worksheet("Bank_Soal_Master")) if _soal_aktif(x)])
+            except Exception as e:
+                st.error(f"Pembersih bank belum dapat dibuka: {e}")
 
         if _menu_owner_pilih == _MENU_OWNER[4]:
             st.caption("Owner dapat membuat PIN pengganti. PIN langsung disimpan dalam bentuk HASH; pengguna dapat menggantinya lagi setelah login.")
