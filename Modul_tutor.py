@@ -8123,10 +8123,13 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                         st.info("Kerjakan di kertas. Setelah selesai menulis, tekan Selesai Mengerjakan (timer berhenti), lalu unggah foto hasilnya dan kirim.")
                         tampilkan_tombol_selesai_mengerjakan(siswa_id, task_id, expander_state_key)
                         return
-                st.info("Kerjakan melalui materi/lampiran dari Tutor. Unggah foto, PDF, audio, atau video hasil pekerjaan, lalu kirim kepada Tutor.")
+                st.info("Kerjakan melalui materi/lampiran dari Tutor. " + (
+                    "Unggah foto, PDF, audio, atau video hasil pekerjaan, lalu kirim kepada Tutor." if mode_pengerjaan == TASK_MODE_OFFLINE
+                    else "Mengunggah hasil bersifat opsional; tekan Kirim bila sudah selesai."))
                 catatan_siswa = st.text_area("Catatan untuk Tutor (opsional):", key=f"cat_{task_id}")
+                _unggah_wajib = (mode_pengerjaan == TASK_MODE_OFFLINE)
                 file_jawaban_offline = st.file_uploader(
-                    "Unggah foto, PDF, audio, atau video hasil pekerjaan:",
+                    "Unggah foto, PDF, audio, atau video hasil pekerjaan" + ("" if _unggah_wajib else " (opsional)") + ":",
                     type=["jpg", "jpeg", "png", "webp", "heic", "heif", "pdf", "mp4", "mov", "webm", "m4v",
                           "mp3", "wav", "m4a", "ogg", "aac"],
                     accept_multiple_files=True,
@@ -8148,7 +8151,7 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                         teks = "Sudah dikerjakan (offline)"
                         if catatan_siswa.strip():
                             teks += " — " + catatan_siswa.strip()
-                        if not file_jawaban_offline and not catatan_siswa.strip():
+                        if _unggah_wajib and not file_jawaban_offline and not catatan_siswa.strip():
                             st.error("Unggah minimal satu foto/PDF atau isi catatan untuk Tutor.")
                         else:
                             validasi_waktu_pengiriman(task_id, siswa_id)
@@ -8187,7 +8190,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "29-11-2026 · Menu siswa di atas, zoom gambar, bobot campuran v22"
+VERSI_KODE = "29-11-2026 · Unggah opsional kecuali offline v23"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
