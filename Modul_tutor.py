@@ -910,7 +910,75 @@ def ubah_soal_untuk_tugas(q):
         "Opsi_List": opsi,
         "Pasangan": pasangan, "Kunci": str(q.get("Kunci_Jawaban", "")),
         "Pembahasan": str(q.get("Pembahasan", "")),
+        **_bobot_dari_bank(q),
     }
+
+
+def _bobot_dari_bank(q):
+    """Bobot dari kolom Bobot bank soal bila berupa angka > 0; bila tidak, biarkan (dianggap 1)."""
+    try:
+        b = float(str(q.get("Bobot", "")).replace(",", ".").strip())
+        return {"Bobot": b} if b > 0 else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _soal_essay_atau_manual(soal):
+    bentuk = str(soal.get("Bentuk_Soal", "")).casefold()
+    if any(k in bentuk for k in ("uraian", "essay", "esai", "isian", "jawaban singkat")):
+        return True
+    return not str(soal.get("Kunci", soal.get("Kunci_Jawaban", "")) or "").strip()
+
+
+def saran_bobot(n_obj, n_es):
+    """Saran bobot per soal agar total 100. Essay 30% (sedikit), 40% (sedang), 50% (banyak)."""
+    if n_obj and not n_es:
+        return round(100.0 / n_obj, 2), 0.0, 0
+    if n_es and not n_obj:
+        return 0.0, round(100.0 / n_es, 2), 100
+    rasio = n_es / (n_obj + n_es)
+    porsi = 30 if rasio <= 0.2 else 40 if rasio <= 0.4 else 50
+    return round((100 - porsi) / n_obj, 2), round(porsi / n_es, 2), porsi
+
+
+def atur_bobot_soal(soal_list, kunci):
+    """Panel bobot: objektif (pilgan, menjodohkan, kompleks, benar/salah) satu isian; essay satu per satu.
+    Mengubah soal_list di tempat hanya jika tutor mengaktifkannya."""
+    if not soal_list:
+        return
+    idx_es = [i for i, q in enumerate(soal_list) if _soal_essay_atau_manual(q)]
+    idx_ob = [i for i in range(len(soal_list)) if i not in idx_es]
+    sid = hashlib.md5("|".join(str(q.get("ID_Soal", i)) for i, q in enumerate(soal_list)).encode()).hexdigest()[:8]
+    kk = f"bobot_{kunci}_{sid}"
+    with st.expander(f"⚖️ Bobot nilai ({len(idx_ob)} objektif, {len(idx_es)} essay)", expanded=False):
+        st.caption("Nilai akhir = rata-rata berbobot. Bobot objektif sama untuk semua soal (pilgan, menjodohkan, kompleks, benar/salah). Bobot essay diatur satu per satu.")
+        if not st.checkbox("Atur bobot sendiri", key=kk + "_on"):
+            st.caption("Memakai bobot bawaan (default 1 per soal).")
+            return
+        b_ob, b_es, porsi = saran_bobot(len(idx_ob), len(idx_es))
+        def _pakai_saran():
+            st.session_state[kk + "_ob"] = float(b_ob or 1.0)
+            for i in idx_es:
+                st.session_state[f"{kk}_es_{i}"] = float(b_es or 1.0)
+        if idx_ob and idx_es:
+            st.info(f"💡 Saran: objektif {100 - porsi}% (≈{b_ob} per soal), essay {porsi}% (≈{b_es} per soal). Total 100.")
+        elif idx_ob or idx_es:
+            st.info(f"💡 Saran: ≈{b_ob or b_es} per soal agar total 100.")
+        st.button("✨ Gunakan saran bobot", key=kk + "_saran", on_click=_pakai_saran)
+        if idx_ob:
+            _kw = {} if (kk + "_ob") in st.session_state else {"value": float(soal_list[idx_ob[0]].get("Bobot", 1) or 1)}
+            st.number_input("Bobot per soal objektif:", min_value=0.1, max_value=100.0, step=0.5, key=kk + "_ob", **_kw)
+            for i in idx_ob:
+                soal_list[i]["Bobot"] = float(st.session_state.get(kk + "_ob", 1.0))
+        for i in idx_es:
+            _kw = {} if f"{kk}_es_{i}" in st.session_state else {"value": float(soal_list[i].get("Bobot", 1) or 1)}
+            st.number_input(f"Bobot essay no. {i + 1}:", min_value=0.1, max_value=100.0, step=0.5, key=f"{kk}_es_{i}", **_kw)
+            soal_list[i]["Bobot"] = float(st.session_state.get(f"{kk}_es_{i}", 1.0))
+        tot = sum(float(q.get("Bobot", 1) or 1) for q in soal_list)
+        tot_ob = sum(float(soal_list[i].get("Bobot", 1) or 1) for i in idx_ob)
+        if tot > 0:
+            st.caption(f"Total bobot {tot:g} · objektif {tot_ob / tot * 100:.0f}% · essay {(tot - tot_ob) / tot * 100:.0f}%. "
+                       "Total tidak harus 100; nilai dihitung sebagai persentase.")
 
 # =========================================================
 # LAMPIRAN MULTIFILE & FLIPBOOK
@@ -1036,6 +1104,57 @@ html,body{margin:0;padding:0;background:#1e293b;font-family:Arial,sans-serif}
     components.html(html, height=tinggi, scrolling=False)
 
 
+def penampil_gambar_zoom(urls, tinggi=640, kunci="zoom"):
+    """Penampil gambar: pindah halaman, zoom (tombol, cubit dua jari, ketuk dua kali), geser, dan buka penuh."""
+    daftar = [img_url(u) for u in urls if str(u or "").strip()]
+    if not daftar:
+        return
+    imgs = json.dumps(daftar, ensure_ascii=False)
+    html = r'''<!doctype html>
+<html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html,body{margin:0;padding:0;background:#1e293b;font-family:Arial,sans-serif;height:100%}
+#bar{display:flex;gap:6px;justify-content:center;align-items:center;padding:8px;flex-wrap:wrap}
+#bar button{padding:9px 13px;border:0;border-radius:8px;background:#dbeafe;color:#123568;font-weight:700;font-size:15px}
+#info,#pct{color:#fff;min-width:56px;text-align:center;font-size:14px}
+#view{overflow:auto;background:#0f172a;height:calc(100% - 58px);-webkit-overflow-scrolling:touch;touch-action:pan-x pan-y}
+#view img{display:block;margin:0 auto;width:100%;max-width:none;background:#fff;user-select:none;-webkit-user-drag:none}
+#err{color:#fecaca;text-align:center;padding:10px}
+</style></head><body>
+<div id="bar"><button id="pv">◀</button><span id="info"></span><button id="nx">▶</button>
+<button id="zo">➖</button><span id="pct">100%</span><button id="zi">➕</button><button id="rs">↺</button></div>
+<div id="view"><img id="im" alt="Halaman"></div><div id="err" hidden></div>
+<script>
+(function(){
+ const imgs=__IMGS__,im=document.getElementById('im'),view=document.getElementById('view'),info=document.getElementById('info'),pct=document.getElementById('pct');
+ let i=0,z=100;
+ function show(){im.src=imgs[i];info.textContent=(i+1)+' / '+imgs.length;apply();view.scrollTo(0,0);}
+ function apply(){z=Math.max(50,Math.min(400,Math.round(z)));im.style.width=z+'%';pct.textContent=z+'%';}
+ im.onerror=function(){const e=document.getElementById('err');e.hidden=false;e.textContent='Gambar gagal dimuat. Gunakan tombol Buka gambar penuh di bawah.';};
+ document.getElementById('pv').onclick=()=>{if(i>0){i--;show();}};
+ document.getElementById('nx').onclick=()=>{if(i<imgs.length-1){i++;show();}};
+ document.getElementById('zi').onclick=()=>{z+=25;apply();};
+ document.getElementById('zo').onclick=()=>{z-=25;apply();};
+ document.getElementById('rs').onclick=()=>{z=100;apply();view.scrollTo(0,0);};
+ let d0=0,z0=100,lt=0;
+ const dist=t=>Math.hypot(t[0].clientX-t[1].clientX,t[0].clientY-t[1].clientY);
+ view.addEventListener('touchstart',e=>{if(e.touches.length===2){d0=dist(e.touches);z0=z;}else{const n=Date.now();if(n-lt<300){z=z>110?100:250;apply();}lt=n;}},{passive:true});
+ view.addEventListener('touchmove',e=>{if(e.touches.length===2&&d0){e.preventDefault();z=z0*dist(e.touches)/d0;apply();}},{passive:false});
+ view.addEventListener('touchend',()=>{d0=0;});
+ show();
+})();
+</script></body></html>'''.replace('__IMGS__', imgs)
+    components.html(html, height=tinggi, scrolling=False)
+    st.link_button("🔍 Buka gambar penuh (zoom bebas)", daftar[0], use_container_width=True)
+
+
+def gambar_dengan_zoom(url, kunci, caption=None):
+    """Tampilkan satu gambar biasa; tombol centang membuka penampil zoom (dimuat hanya bila diminta)."""
+    st.image(img_url(url), caption=caption, use_container_width=True)
+    if st.checkbox("🔍 Perbesar gambar", key=f"zoomchk_{kunci}"):
+        penampil_gambar_zoom([url], tinggi=560, kunci=kunci)
+
+
 def tampilkan_materi(teks_lampiran):
     items = parse_lampiran(teks_lampiran)
     if not items:
@@ -1044,8 +1163,9 @@ def tampilkan_materi(teks_lampiran):
     gambar = [url for jenis, url in items if jenis == "img"]
     lainnya = [(jenis, url) for jenis, url in items if jenis != "img"]
     if gambar:
-        st.markdown("#### 🖼️ Flipbook Materi")
-        flipbook_gambar(gambar)
+        st.markdown("#### 🖼️ Materi (bisa di-zoom)")
+        st.caption("Cubit dua jari atau ketuk dua kali untuk memperbesar. Geser untuk melihat bagian lain.")
+        penampil_gambar_zoom(gambar, tinggi=680, kunci="materi")
         for i, url_gambar in enumerate(gambar, 1):
             st.link_button(f"⬇️ Unduh halaman {i}", url_gambar, use_container_width=True)
     for jenis, url in lainnya:
@@ -2994,7 +3114,7 @@ def tampilkan_media_url(url, mime="", nama="Lampiran"):
     elif jenis == "audio":
         st.audio(media_url)
     elif jenis == "img":
-        st.image(img_url(url), caption=nama, use_container_width=True)
+        gambar_dengan_zoom(url, "lamp_" + hashlib.md5(str(url).encode()).hexdigest()[:10], caption=nama)
     else:
         st.link_button(f"📎 Buka {nama}", url, use_container_width=True)
 
@@ -6853,7 +6973,7 @@ def _tampilkan_soal_dan_jawaban(daftar_soal, jawaban, hasil, tugas=None):
         else:
             st.markdown(f"**{i}. Lihat soal nomor {i} pada lampiran di atas.**")
         if str(soal.get("Url_Gambar", "") or "").strip():
-            st.image(img_url(soal["Url_Gambar"]), use_container_width=True)
+            gambar_dengan_zoom(soal["Url_Gambar"], f"hs_{(tugas or {}).get('ID_Tugas', '')}_{i}")
         tampilkan_media_soal(soal)
         opsi = soal.get("Opsi_List", [])
         if isinstance(opsi, list) and opsi:
@@ -7765,7 +7885,7 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                     data_soal_tidak_lengkap = True
                     st.warning(f"Label pilihan jawaban nomor {i} belum lengkap. Tutor perlu melengkapi A/B/C/D.")
                 if soal.get("Url_Gambar"):
-                    st.image(img_url(soal["Url_Gambar"]), use_container_width=True)
+                    gambar_dengan_zoom(soal["Url_Gambar"], f"ol_{task_id}_{i}")
                 tampilkan_media_soal(soal)
 
                 # Simpan segera setelah perubahan jawaban. Batch berkala tetap menjadi
@@ -8067,7 +8187,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "29-11-2026 · Portofolio tertata, tingkat tampil siswa v21"
+VERSI_KODE = "29-11-2026 · Menu siswa di atas, zoom gambar, bobot campuran v22"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -8140,6 +8260,7 @@ if peran == "🎓 Siswa":
                         if cocok_pin and pin_lama_plain:
                             upgrade_pin_lama(ws_akun_login, akun_siswa, "PIN_Password", pin_siswa)
                         st.session_state.siswa_logged_in = True
+                        st.session_state.pop("_sidebar_siswa_ditutup", None)
                         st.session_state.siswa_nama = siswa_match.get("Nama_Siswa", siswa_match.get("Nama_Lengkap", "Siswa"))
                         st.session_state.siswa_id = str(siswa_match.get("ID_SISWA", siswa_match.get("ID_Siswa", ""))).strip()
                         st.session_state.siswa_jenjang = str(siswa_match.get("Jenjang", "SD")).strip().upper()
@@ -8265,12 +8386,24 @@ if peran == "🎓 Siswa":
         # Bersihkan pilihan menu lama agar sesi yang masih menyimpan "Materi" tetap aman.
         if st.session_state.get("menu_navigasi_siswa") == "📖 Materi":
             st.session_state.pop("menu_navigasi_siswa", None)
-        menu_siswa = st.sidebar.radio(
-            "MENU SISWA",
-            ["🏠 Beranda", "📝 Tugas", "📌 PR", "📝 Hasil Penilaian", "📈 Riwayat Belajar", "🔐 Keamanan"],
-            label_visibility="visible",
-            key="menu_navigasi_siswa"
-        )
+        st.markdown("""<style>
+        .st-key-menu_siswa_atas div[role="radiogroup"]{flex-wrap:nowrap;overflow-x:auto;gap:8px;padding:4px 2px 10px;-webkit-overflow-scrolling:touch}
+        .st-key-menu_siswa_atas div[role="radiogroup"] label{flex:0 0 auto;white-space:nowrap;background:#e8f0fe;border:2px solid #c7d7f5;border-radius:999px;padding:8px 16px;margin:0;font-weight:700}
+        .st-key-menu_siswa_atas div[role="radiogroup"] label:has(input:checked){background:#1d4ed8;border-color:#1d4ed8}
+        .st-key-menu_siswa_atas div[role="radiogroup"] label:has(input:checked) *{color:#fff !important}
+        .st-key-menu_siswa_atas div[role="radiogroup"] label > div:first-child{display:none}
+        </style>""", unsafe_allow_html=True)
+        with st.container(key="menu_siswa_atas"):
+            menu_siswa = st.radio(
+                "MENU SISWA",
+                ["🏠 Beranda", "📝 Tugas", "📌 PR", "📝 Hasil Penilaian", "📈 Riwayat Belajar", "🔐 Keamanan"],
+                horizontal=True, label_visibility="collapsed",
+                key="menu_navigasi_siswa"
+            )
+        if not st.session_state.get("_sidebar_siswa_ditutup"):
+            st.session_state["_sidebar_siswa_ditutup"] = True
+            components.html("""<script>try{const d=window.parent.document;
+            if(window.parent.innerWidth<1000){const b=d.querySelector('[data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebarCollapseButton"]');if(b)b.click();}}catch(e){}</script>""", height=0)
         st.sidebar.markdown("---")
         tombol_kembali("menu_navigasi_siswa")
         tombol_muat_ulang_sidebar("muat_ulang_siswa")
@@ -8297,7 +8430,7 @@ if peran == "🎓 Siswa":
                 st.button(f"▶ Ada {pending} tugas menunggu. Kerjakan sekarang!", type="primary", key="beranda_ke_tugas",
                           use_container_width=True,
                           on_click=lambda: st.session_state.update({"menu_navigasi_siswa": "📝 Tugas"}))
-            st.info("Pilih menu di sebelah kiri untuk mengerjakan tugas dan PR, melihat nilai, atau memeriksa riwayat belajar.")
+            st.info("Pilih menu di bagian atas halaman untuk mengerjakan tugas dan PR, melihat nilai, atau memeriksa riwayat belajar.")
 
         elif menu_siswa == "📝 Tugas":
             st.markdown("### 📝 Tugas Pembelajaran")
@@ -9204,6 +9337,7 @@ elif peran == "🔒 Pengajar / Tutor":
 
                                 if soal_dipilih:
                                     st.caption("Soal, tipe, opsi, dan kunci diambil langsung dari Bank Soal Master. Tidak perlu konfigurasi ulang.")
+                                    atur_bobot_soal(soal_dipilih, f"{k}")
 
                             source_ready = bool(soal_dipilih)
                             mode_pengerjaan = TASK_MODE_ONLINE
@@ -10348,30 +10482,39 @@ elif peran == "🔒 Pengajar / Tutor":
                             return tg.get("Nama_Siswa", _peta_k[k].get("ID_Siswa")), tg.get("Judul_Tugas", _peta_k[k].get("ID_Penugasan"))
                         _cari_a = st.text_input("🔍 Cari nama anak atau tugas:", key="auto_cari").strip().casefold()
                         _tampil_k = [k for k in _peta_k if not _cari_a or _cari_a in " ".join(map(str, _nama_k(k))).casefold()]
-                        st.dataframe(pd.DataFrame([
-                            {"Siswa": _nama_k(k)[0], "Tugas": _nama_k(k)[1], "Nilai": _peta_k[k].get("Nilai"),
-                             "Dilihat siswa": TINGKAT_TAMPIL[baca_tingkat_tampil(info_tgs.get(str(_peta_k[k].get("ID_Penugasan", "")).strip(), {}))]}
-                            for k in _tampil_k]), use_container_width=True, hide_index=True)
+                        _pesan_auto = st.session_state.pop("_pesan_auto_tampil", None)
+                        if _pesan_auto:
+                            st.success(_pesan_auto)
+                        st.markdown("  \n".join(
+                            f"• **{_nama_k(k)[0]}** · {_nama_k(k)[1]} · nilai {_peta_k[k].get('Nilai')} → "
+                            f"_{TINGKAT_TAMPIL[baca_tingkat_tampil(info_tgs.get(str(_peta_k[k].get('ID_Penugasan', '')).strip(), {}))]}_"
+                            for k in _tampil_k) or "Tidak ada yang cocok dengan pencarian.")
                         _dipilih_a = st.multiselect("Pilih anak (boleh banyak):", _tampil_k, key="auto_pilih",
                                                     format_func=lambda k: f"{_nama_k(k)[0]} · {_nama_k(k)[1]} · nilai {_peta_k[k].get('Nilai')}")
                         _tingkat_a = st.radio("Anak melihat:", list(TINGKAT_TAMPIL), format_func=lambda k: TINGKAT_TAMPIL[k], key="auto_tingkat")
                         if st.button(f"💾 Terapkan ke {len(_dipilih_a)} anak", disabled=not _dipilih_a, key="auto_terapkan"):
                             _ws_t = get_worksheet("Tugas_Sesi_Siswa_v2")
                             _ok, _gagal = 0, []
-                            for k in _dipilih_a:
-                                try:
-                                    if set_tampil_kunci(_ws_t, str(_peta_k[k].get("ID_Penugasan", "")).strip(), _tingkat_a):
-                                        _ok += 1
-                                    else:
+                            with st.spinner("Menyimpan pilihan..."):
+                                for k in _dipilih_a:
+                                    try:
+                                        if set_tampil_kunci(_ws_t, str(_peta_k[k].get("ID_Penugasan", "")).strip(), _tingkat_a):
+                                            _ok += 1
+                                        else:
+                                            _gagal.append(str(_nama_k(k)[0]))
+                                    except Exception:
                                         _gagal.append(str(_nama_k(k)[0]))
-                                except Exception:
-                                    _gagal.append(str(_nama_k(k)[0]))
-                            if _ok:
-                                st.success(f"{_ok} anak diperbarui. Perubahan langsung terlihat di akun mereka.")
                             if _gagal:
                                 st.error("Gagal untuk: " + ", ".join(_gagal))
-                            if _ok and not _gagal:
-                                st.rerun()
+                            if _ok:
+                                st.session_state["_pesan_auto_tampil"] = (
+                                    f"✅ {_ok} anak diperbarui: {TINGKAT_TAMPIL[_tingkat_a]}. "
+                                    "Anak melihatnya setelah membuka ulang tugas atau menekan 🔄 Muat ulang data.")
+                                if not _gagal:
+                                    st.session_state["auto_pilih"] = []
+                                    st.rerun()
+                                else:
+                                    st.success(st.session_state.pop("_pesan_auto_tampil"))
                         with st.expander("✏️ Koreksi nilai / lihat rincian jawaban", expanded=False):
                             _pilih_k = st.selectbox(
                                 "Pilih nilai:", list(_peta_k), key="koreksi_pilih",
