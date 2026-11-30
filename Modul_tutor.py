@@ -5080,8 +5080,25 @@ def _tampilkan_jawaban_per_soal(tugas, jawaban_dict):
                 kunci = json.dumps(kunci, ensure_ascii=False)
             if str(kunci).strip():
                 st.markdown(f"**🔑 Kunci:** {rapikan_rumus(kunci)}")
-            if str(soal.get("Pembahasan", "") or "").strip():
-                st.markdown(f"**📖 Pembahasan:** {rapikan_rumus(soal.get('Pembahasan'))}")
+            _pemb = str(soal.get("Pembahasan", "") or "").strip() or _pembahasan_dari_bank(soal.get("ID_Soal", ""))
+            if _pemb:
+                st.markdown(f"**📖 Pembahasan:** {rapikan_rumus(_pemb)}")
+            else:
+                st.caption("📖 Pembahasan belum tersimpan untuk soal ini.")
+
+
+def _pembahasan_dari_bank(id_soal):
+    """Cadangan untuk tutor: ambil pembahasan dari Bank_Soal_Master bila tugas lama tidak menyimpannya."""
+    id_soal = str(id_soal or "").strip()
+    if not id_soal:
+        return ""
+    try:
+        for r in baca_records_aman(get_worksheet("Bank_Soal_Master")):
+            if str(r.get("Kode_Soal", "")).strip() == id_soal:
+                return str(r.get("Pembahasan", "") or "").strip()
+    except Exception:
+        pass
+    return ""
 
 
 def tampilkan_pilih_soal_portofolio(nama_siswa, daftar_tugas):
@@ -5768,6 +5785,10 @@ def tampilkan_konverter_bank_soal(konteks="owner"):
         if st.button(f"💾 Simpan {len(siap)} soal ke Bank_Soal_Master", type="primary", key=f"{k}_simpan"):
             try:
                 ws_bank = get_worksheet("Bank_Soal_Master")
+                if "Pembahasan" not in hasil["headers"] and any(str(x.get("Pembahasan", "")).strip() for x in siap):
+                    # Tanpa kolom ini pembahasan terbuang diam-diam; tambahkan di ujung kanan header.
+                    ws_bank.update_cell(1, len(hasil["headers"]) + 1, "Pembahasan")
+                    hasil["headers"] = list(hasil["headers"]) + ["Pembahasan"]
                 baris_tulis = [bank_susun_sesuai_header(hasil["headers"], b) for b in siap]
                 baris_awal, baris_akhir = _panggil_sheets_dengan_retry_429(
                     _tulis_baris_bank, ws_bank, baris_tulis, len(hasil["headers"])
@@ -8500,7 +8521,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "30-11-2026 · Perbaikan tombol Terapkan & Batalkan v26"
+VERSI_KODE = "30-11-2026 · Pembahasan untuk tutor v27"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
