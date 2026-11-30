@@ -4640,8 +4640,8 @@ def _kunci_autosave_form(id_siswa, tutor):
 
 # Nilai tombol (mis. "Salin konfigurasi nomor N") tidak boleh disimpan atau dipulihkan:
 # Streamlit melarang penulisan nilai tombol lewat session_state.
-KUNCI_TOMBOL_TIDAK_DISIMPAN = ("_salin_",)
-JEDA_AUTOSAVE_DETIK = 15
+KUNCI_TOMBOL_TIDAK_DISIMPAN = ("_salin_", "_saran", "_simpan_sekarang_")
+JEDA_AUTOSAVE_DETIK = 4
 
 
 def _kunci_tombol(nama):
@@ -4657,7 +4657,7 @@ def _ambil_widget_state_form(k):
         f"template_nama_{k}", f"ps_{k}_", f"fj_{k}", f"fk_{k}",
         f"fm_{k}", f"ft_{k}", f"fb_{k}",
         f"bb_cari_{k}", f"bb_mp_{k}", f"bb_kelas_{k}", f"bb_pilih_{k}_", f"ubah_cfg_{k}",
-        f"unggah_oleh_{k}"
+        f"unggah_oleh_{k}", f"bobot_{k}_"
     )
     prefix_awalan = f"cfg_{k}_"
     hasil = {}
@@ -4701,6 +4701,49 @@ def catat_persetujuan_nilai(id_jawaban, id_tugas, id_siswa, nilai_sementara,
     ], value_input_option="RAW")
     _baca_values_cache.clear()
     return True
+
+
+def parse_kunci_menjodohkan(teks, n_kiri, n_kanan):
+    """Baca kunci seperti '1=C 2=A', '1C,2A', atau 'A=3 B=1' (arah bebas; sisi angka = butir kiri).
+    Kembalikan (pasangan_kunci dict, daftar_masalah)."""
+    hasil, masalah = {}, []
+    for m in re.finditer(r"(\d+)\s*[=:>\-.)]*\s*([A-Za-z])(?![A-Za-z])|(?<![A-Za-z])([A-Za-z])\s*[=:>\-.)]*\s*(\d+)", str(teks or "")):
+        if m.group(1):
+            kiri, kanan = m.group(1), m.group(2).upper()
+        else:
+            kiri, kanan = m.group(4), m.group(3).upper()
+        kiri = str(int(kiri))
+        if not (1 <= int(kiri) <= n_kiri):
+            masalah.append(f"butir {kiri} di luar 1–{n_kiri}")
+        elif ord(kanan) - 65 >= n_kanan:
+            masalah.append(f"pilihan {kanan} di luar A–{chr(64 + n_kanan)}")
+        elif kiri in hasil and hasil[kiri] != kanan:
+            masalah.append(f"butir {kiri} ditulis dua kali")
+        else:
+            hasil[kiri] = kanan
+    kosong = [str(i) for i in range(1, n_kiri + 1) if str(i) not in hasil]
+    if kosong and hasil:
+        masalah.append("butir belum berkunci: " + ", ".join(kosong))
+    return hasil, masalah
+
+
+def bangun_menjodohkan_dari_pasangan(teks):
+    """Dari baris 'kiri = kanan' hasilkan (pasangan, kunci). Kode kiri 1..n, kode kanan A.. diacak stabil."""
+    pasang = []
+    for baris in str(teks or "").splitlines():
+        if "=" in baris:
+            kiri, kanan = baris.split("=", 1)
+            if kiri.strip() and kanan.strip():
+                pasang.append((kiri.strip(), kanan.strip()))
+    if len(pasang) > 26:
+        pasang = pasang[:26]
+    urut = list(range(len(pasang)))
+    random.Random(hashlib.md5(str(teks).encode("utf-8")).hexdigest()).shuffle(urut)
+    kode_kanan = {idx: chr(65 + n) for n, idx in enumerate(urut)}
+    kolom_a = {str(i + 1): pasang[i][0] for i in range(len(pasang))}
+    kolom_b = {kode_kanan[idx]: pasang[idx][1] for idx in sorted(urut, key=lambda i: kode_kanan[i])}
+    kunci = {"pasangan": {str(i + 1): kode_kanan[i] for i in range(len(pasang))}}
+    return {"kolom_A": kolom_a, "kolom_B": kolom_b}, kunci
 
 
 def validasi_konfigurasi_soal(soal):
@@ -4823,19 +4866,6 @@ def buat_konfigurasi_kartu_soal(jumlah, key_prefix, konfigurasi_awal=None):
                 kp_awal = (awal.get("Kunci", {}) or {}).get("pasangan", {}) if isinstance(awal.get("Kunci", {}), dict) else {}
                 def _pasangan_ke_teks(data):
                     return "\n".join(f"{k}:{v}" for k, v in (data or {}).items())
-                col_a = st.text_area(
-                    "Kolom A (satu baris kode:teks)",
-                    value=_pasangan_ke_teks(a_awal), key=f"{key_prefix}_a_{nomor}", height=90
-                )
-                col_b = st.text_area(
-                    "Kolom B (satu baris kode:teks)",
-                    value=_pasangan_ke_teks(b_awal), key=f"{key_prefix}_b_{nomor}", height=90
-                )
-                key_pair = st.text_input(
-                    "Kunci pasangan (format A:X|B:Y)",
-                    value="|".join(f"{k}:{v}" for k, v in kp_awal.items()),
-                    key=f"{key_prefix}_kp_{nomor}"
-                )
                 def _parse_baris_pasangan(teks):
                     out = {}
                     for row in str(teks or "").splitlines():
@@ -4844,11 +4874,53 @@ def buat_konfigurasi_kartu_soal(jumlah, key_prefix, konfigurasi_awal=None):
                             if k.strip() and v.strip():
                                 out[k.strip()] = v.strip()
                     return out
-                pasangan = {
-                    "kolom_A": _parse_baris_pasangan(col_a),
-                    "kolom_B": _parse_baris_pasangan(col_b)
-                }
-                kunci = {"pasangan": _parse_pasangan_manual(key_pair)}
+                _cara = st.radio("Cara mengisi:", ["🔢 Soal sudah di PDF (isi kunci saja)", "✍️ Tulis pasangan langsung", "🧩 Pakai kode (lanjutan)"],
+                                 key=f"{key_prefix}_cara_{nomor}")
+                if _cara.startswith("🔢"):
+                    st.caption("Isi tulisan soal sudah ada di PDF. Cukup tentukan jumlah butir, jumlah pilihan, dan kuncinya.")
+                    _n_awal = len(a_awal) or 4
+                    _m_awal = len(b_awal) or _n_awal
+                    c1, c2 = st.columns(2)
+                    n_kiri = int(c1.number_input("Jumlah butir (kiri)", 1, 26, _n_awal, key=f"{key_prefix}_nkiri_{nomor}"))
+                    n_kanan = int(c2.number_input("Jumlah pilihan (kanan)", 1, 26, max(_m_awal, 1), key=f"{key_prefix}_nkanan_{nomor}"))
+                    _kunci_awal = " ".join(f"{k}={v}" for k, v in kp_awal.items())
+                    teks_kunci = st.text_input("Kunci (contoh: 1=C 2=A 3=D 4=B)", value=_kunci_awal,
+                                               key=f"{key_prefix}_kk_{nomor}")
+                    kp_ok, kp_masalah = parse_kunci_menjodohkan(teks_kunci, n_kiri, n_kanan)
+                    if kp_masalah:
+                        st.caption("Belum lengkap: " + "; ".join(kp_masalah))
+                    pasangan = {
+                        "kolom_A": {str(i): f"Butir {i}" for i in range(1, n_kiri + 1)},
+                        "kolom_B": {chr(64 + j): f"Pilihan {chr(64 + j)}" for j in range(1, n_kanan + 1)},
+                    }
+                    kunci = {"pasangan": kp_ok if not kp_masalah else {}}
+                elif _cara.startswith("✍️"):
+                    st.caption("Satu baris = satu pasangan yang benar: teks kiri, tanda =, teks kanan. Kode dan pengacakan pilihan dibuat otomatis.")
+                    _awal_langsung = "\n".join(
+                        f"{a_awal.get(ka, '')} = {b_awal.get(kb, '')}" for ka, kb in kp_awal.items() if ka in a_awal and kb in b_awal)
+                    teks_pas = st.text_area(
+                        "Pasangan (kiri = kanan)", value=_awal_langsung, key=f"{key_prefix}_pas_{nomor}", height=140,
+                        placeholder="Rukun iman pertama = Iman kepada Allah\nRukun iman kedua = Iman kepada malaikat")
+                    pasangan, kunci = bangun_menjodohkan_dari_pasangan(teks_pas)
+                else:
+                    col_a = st.text_area(
+                        "Kolom A (satu baris kode:teks)",
+                        value=_pasangan_ke_teks(a_awal), key=f"{key_prefix}_a_{nomor}", height=90
+                    )
+                    col_b = st.text_area(
+                        "Kolom B (satu baris kode:teks)",
+                        value=_pasangan_ke_teks(b_awal), key=f"{key_prefix}_b_{nomor}", height=90
+                    )
+                    key_pair = st.text_input(
+                        "Kunci pasangan (format A:X|B:Y)",
+                        value="|".join(f"{k}:{v}" for k, v in kp_awal.items()),
+                        key=f"{key_prefix}_kp_{nomor}"
+                    )
+                    pasangan = {
+                        "kolom_A": _parse_baris_pasangan(col_a),
+                        "kolom_B": _parse_baris_pasangan(col_b)
+                    }
+                    kunci = {"pasangan": _parse_pasangan_manual(key_pair)}
             soal = {
                 "Teks_Soal": "", "Bentuk_Soal": tipe, "Opsi_List": opsi,
                 "Pasangan": pasangan, "Kunci": kunci,
@@ -5060,6 +5132,7 @@ _BANK_RE_KUNCI = re.compile(r"^\s*(?:kunci(?:\s+jawaban)?|jawaban(?:\s+benar)?|a
 _BANK_RE_BAHAS = re.compile(r"^\s*(?:pembahasan|penjelasan|explanation)\s*[:=]\s*(.*)$", re.I)
 _BANK_RE_BENTUK = re.compile(r"^\s*(?:tipe|bentuk|jenis)(?:\s+soal)?\s*[:=]\s*(.*)$", re.I)
 _BANK_RE_LABEL = re.compile(r"^\s*\(?[A-Ha-h][.)]\s+")
+_BANK_RE_PASANGAN_JUDUL = re.compile(r"^\s*pasangan(?:\s+jawaban)?\s*:\s*$", re.I)
 
 _BANK_ALIAS_BENTUK = {
     "pilihan ganda": "Pilihan ganda", "pg": "Pilihan ganda", "pilgan": "Pilihan ganda",
@@ -5070,7 +5143,8 @@ _BANK_ALIAS_BENTUK = {
     "bs": "Benar-Salah", "true false": "Benar-Salah", "true/false": "Benar-Salah",
     "essay": "Essay", "esai": "Essay", "uraian": "Essay", "isian": "Essay",
     "isian singkat": "Essay", "jawaban singkat": "Essay",
-    "menjodohkan": "Menjodohkan",
+    "menjodohkan": "Menjodohkan", "benar/salah": "Benar-Salah", "pilihan ganda kompleks (mcma)": "PGK MCMA",
+    "mencocokkan": "Menjodohkan", "pasangkan": "Menjodohkan",
 }
 _BANK_ALIAS_KOLOM = {
     "teks": ["teks soal", "soal", "pertanyaan", "teks", "question", "butir soal", "teks_soal"],
@@ -5194,7 +5268,15 @@ def bank_parse_teks_soal(teks):
             m_kunci, m_bahas, m_bentuk, m_opsi = (
                 _BANK_RE_KUNCI.match(b), _BANK_RE_BAHAS.match(b), _BANK_RE_BENTUK.match(b), _BANK_RE_OPSI.match(b)
             )
-            if m_kunci:
+            if _BANK_RE_PASANGAN_JUDUL.match(b):
+                mode = "pasangan"
+            elif (mode == "pasangan" or (mode == "bentuk" and re.match(r"\s*(menjodohkan|mencocokkan|pasangkan)", item.get("bentuk", ""), re.I))) \
+                    and "=" in b and not m_kunci and not m_bahas and not m_opsi:
+                kiri_p, kanan_p = b.split("=", 1)
+                if kiri_p.strip() and kanan_p.strip():
+                    item.setdefault("pasangan", []).append((kiri_p.strip(), kanan_p.strip()))
+                    mode = "pasangan"
+            elif m_kunci:
                 item["kunci"], mode = m_kunci.group(1).strip(), "kunci"
             elif m_bahas:
                 item["pembahasan"], mode = m_bahas.group(1).strip(), "bahas"
@@ -5460,8 +5542,16 @@ def bank_bangun_baris(raw, meta, bentuk_peta=None):
     kunci_teks = []
     kunci_raw = rapikan_rumus(str(raw.get("kunci", "") or "").strip())
 
+    opsi_json = kunci_json = None
     if bentuk == "Menjodohkan":
-        masalah.append("soal menjodohkan perlu diisi manual di sheet (format JSON kolom A/B)")
+        pas_baris = [(rapikan_rumus(a), rapikan_rumus(b)) for a, b in (raw.get("pasangan") or [])]
+        if len(pas_baris) < 2:
+            masalah.append("menjodohkan butuh minimal 2 baris pasangan 'kiri = kanan' di bawah 'Pasangan:'")
+        else:
+            pas, kun = bangun_menjodohkan_dari_pasangan("\n".join(f"{a} = {b}" for a, b in pas_baris))
+            opsi_json = json.dumps(pas, ensure_ascii=False)
+            kunci_json = json.dumps(kun, ensure_ascii=False)
+            catatan.append(f"menjodohkan {len(pas_baris)} pasangan, pilihan kanan diacak otomatis")
     else:
         opsi_asli = list(opsi)
         sinonim_benar = {"b", "benar", "true", "t", "ya", "betul", "right", "correct", "yes", "y"}
@@ -5521,8 +5611,8 @@ def bank_bangun_baris(raw, meta, bentuk_peta=None):
         "Jenjang": _ambil("jenjang"), "Kelas": _ambil("kelas"), "Mapel": _ambil("mapel"),
         "Bab_Atau_Topik": _ambil("topik"),
         "Bentuk_Soal": bentuk_akhir, "Teks_Soal": gabung_wacana(wacana_raw, teks),
-        "Opsi_Jawaban": sep.join(opsi) if bentuk != "Essay" else "",
-        "Kunci_Jawaban": sep.join(kunci_teks),
+        "Opsi_Jawaban": opsi_json if opsi_json is not None else (sep.join(opsi) if bentuk != "Essay" else ""),
+        "Kunci_Jawaban": kunci_json if kunci_json is not None else sep.join(kunci_teks),
         "Pembahasan": rapikan_rumus(str(raw.get("pembahasan", "") or "").strip()),
         "URL_Gambar": str(raw.get("url_gambar", "") or "").strip(),
         "URL_Audio": str(raw.get("url_audio", "") or "").strip(),
@@ -6799,6 +6889,73 @@ def tampilkan_cetak_tugas(daftar_tugas_online):
                            key="cetak_unduh", use_container_width=True)
 
 
+def baca_kunci_lampiran(t):
+    """Daftar kunci jawaban berupa gambar/PDF yang dilampirkan tutor (di metadata Soal_JSON)."""
+    try:
+        data = json.loads(str((t or {}).get("Soal_JSON", "") or "[]"))
+    except (ValueError, TypeError):
+        return []
+    if isinstance(data, list) and data and isinstance(data[0], dict) and TASK_META_KEY in data[0]:
+        meta = data[0].get(TASK_META_KEY, {})
+        daftar = meta.get("kunci_lampiran") if isinstance(meta, dict) else None
+        if isinstance(daftar, list):
+            return [x for x in daftar if isinstance(x, dict) and x.get("url")]
+    return []
+
+
+def simpan_kunci_lampiran_tugas(ws, id_tugas, lampiran, tampil, mode_bawaan=None):
+    """Simpan daftar kunci lampiran dan status tampil (True/False) pada metadata Soal_JSON satu tugas."""
+    data = ws.get_all_values()
+    headers = [str(h).strip() for h in data[0]] if data else []
+    if "ID_Tugas" not in headers or "Soal_JSON" not in headers:
+        return False
+    i_id, i_js = headers.index("ID_Tugas"), headers.index("Soal_JSON")
+    for row in data[1:]:
+        if i_id < len(row) and str(row[i_id]).strip() == str(id_tugas).strip():
+            try:
+                daftar = json.loads(row[i_js] if i_js < len(row) and row[i_js] else "[]")
+            except (ValueError, TypeError):
+                return False
+            if not isinstance(daftar, list):
+                return False
+            if daftar and isinstance(daftar[0], dict) and TASK_META_KEY in daftar[0]:
+                meta = daftar[0].get(TASK_META_KEY)
+                meta = meta if isinstance(meta, dict) else {}
+                daftar = daftar[1:]
+            else:
+                meta = {"mode": mode_bawaan or (TASK_MODE_ONLINE if daftar else TASK_MODE_UPLOAD)}
+            if lampiran:
+                meta["kunci_lampiran"] = lampiran
+            else:
+                meta.pop("kunci_lampiran", None)
+            if tampil and lampiran:
+                if meta.get("tampil_kunci") not in ("kunci", "kp", True):
+                    meta["tampil_kunci"] = "kunci"
+            elif not tampil:
+                meta.pop("tampil_kunci", None)
+            teks = json.dumps([{TASK_META_KEY: meta}] + daftar, ensure_ascii=False)
+            if len(teks) > BATAS_SEL_SHEETS + 4000:
+                raise ValueError("Data tugas terlalu besar untuk diperbarui.")
+            return edit_tugas_terkirim(ws, id_tugas, {"Soal_JSON": teks})
+    return False
+
+
+def tampilkan_kunci_lampiran_siswa(t):
+    """Untuk siswa: kunci jawaban gambar/PDF dari tutor, hanya bila tutor mengizinkan (tingkat kunci/kp)."""
+    if baca_tingkat_tampil(t) not in ("kunci", "kp"):
+        return
+    daftar = baca_kunci_lampiran(t)
+    if not daftar:
+        return
+    st.markdown("🔑 **Kunci jawaban dari Tutor:**")
+    for n, lamp in enumerate(daftar):
+        url = str(lamp.get("url", ""))
+        if str(lamp.get("mime", "")).startswith("image/") or jenis_dari_mime(lamp.get("mime", ""), lamp.get("nama", "")) == "img":
+            gambar_dengan_zoom(url, f"kunci_{str(t.get('ID_Tugas', ''))}_{n}", caption=lamp.get("nama"))
+        else:
+            st.link_button(f"📄 Buka kunci: {lamp.get('nama') or n + 1}", url, use_container_width=True)
+
+
 def tampilkan_kelola_tugas_siswa(nama_pantau, tutor_id):
     """Alat tutor per siswa: daftar, edit, tampilan hasil ke siswa, cetak, batalkan. Hanya tugas milik tutor."""
     try:
@@ -6889,6 +7046,79 @@ def tampilkan_kelola_tugas_siswa(nama_pantau, tutor_id):
                             st.error("Tugas tidak ditemukan di sheet.")
                     except Exception as _e:
                         st.error(f"Gagal menyimpan: {_e}")
+        _tugas_nk = [t for t in semua_tugas if "batal" not in str(t.get("Status_Tugas", "")).lower()
+                     and mode_tugas(t) in (TASK_MODE_OFFLINE, TASK_MODE_UPLOAD, TASK_MODE_ONLINE)]
+        if _tugas_nk:
+            with st.expander("📝 Beri nilai & kunci jawaban gambar", expanded=False):
+                _peta_nk = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {str(t.get('Tanggal', ''))[:10]} | "
+                            f"{label_status(t, status_pantau, nilai_pantau)[1]}": t for t in reversed(_tugas_nk)}
+                _pilih_nk = st.selectbox("Pilih tugas:", list(_peta_nk.keys()), key="kelola_nk_pilih")
+                _t_nk = _peta_nk[_pilih_nk]
+                _id_nk = str(_t_nk.get("ID_Tugas", "")).strip()
+                _st_nk = label_status(_t_nk, status_pantau, nilai_pantau)[0]
+                st.markdown("**1) Nilai**")
+                _jwb_nk = next((x for x in jwb_pantau if str(x.get("ID_Tugas", "")).strip() == _id_nk), None)
+                if _st_nk == "dinilai":
+                    st.success("Nilai sudah terbit. Untuk mengubah, buka ✅ Nilai otomatis, lalu ✏️ Koreksi nilai.")
+                elif _jwb_nk and "menunggu" in str(_jwb_nk.get("Status", "")).casefold():
+                    def _buka_periksa(kunci_p=f"{_id_nk}|{str(_jwb_nk.get('ID_Siswa', '')).strip()}"):
+                        st.session_state["_periksa_terpilih"] = kunci_p
+                        st.session_state["portofolio_bagian"] = "📥 Perlu diperiksa"
+                    st.info("Siswa sudah mengirim hasil. Tekan tombol di bawah untuk membuka formulir nilai.")
+                    st.button("📝 Periksa & beri nilai sekarang", key=f"nk_periksa_{_id_nk}",
+                              on_click=_buka_periksa, type="primary")
+                else:
+                    def _buka_input_tutor():
+                        st.session_state.pop("_periksa_terpilih", None)
+                        st.session_state["portofolio_bagian"] = "📥 Perlu diperiksa"
+                    st.info("Siswa belum mengirim hasil. Bila kertas jawabannya dibawa ke Anda, unggah fotonya lewat "
+                            "'Tugas offline yang belum ada hasilnya: input oleh Tutor', lalu beri nilai.")
+                    st.button("🗒️ Buka input hasil oleh Tutor", key=f"nk_input_{_id_nk}", on_click=_buka_input_tutor)
+                st.markdown("**2) Kunci jawaban berupa gambar/PDF**")
+                _ada_kunci = baca_kunci_lampiran(_t_nk)
+                if _ada_kunci:
+                    st.caption(f"Sudah ada {len(_ada_kunci)} lampiran kunci. Mengunggah lagi akan menggantikannya.")
+                _file_kunci = st.file_uploader("Foto atau PDF kunci jawaban:", type=["jpg", "jpeg", "png", "webp", "pdf"],
+                                               accept_multiple_files=True, key=f"nk_file_{_id_nk}")
+                _tampil_nk = st.radio("Siswa boleh melihat kunci ini?", ["Ya, setelah nilai terbit", "Tidak, simpan saja"],
+                                      key=f"nk_tampil_{_id_nk}", horizontal=True)
+                _semua_nk = st.checkbox("Terapkan ke semua siswa yang menerima tugas yang sama",
+                                        key=f"nk_semua_{_id_nk}")
+                c_nk1, c_nk2 = st.columns(2)
+                if c_nk1.button("💾 Simpan kunci", key=f"nk_simpan_{_id_nk}", disabled=not _file_kunci):
+                    try:
+                        with st.spinner("Mengunggah kunci..."):
+                            _lamp = []
+                            for _f in _file_kunci:
+                                _url = upload_lampiran_ke_drive(_f.getvalue(), _f.name, _f.type or "application/octet-stream")
+                                _lamp.append({"url": _url, "nama": _f.name, "mime": _f.type or ""})
+                            _targets = [_t_nk]
+                            if _semua_nk:
+                                _targets = [x for x in get_student_tasks()
+                                            if tugas_milik_tutor(x, tutor_id)
+                                            and "batal" not in str(x.get("Status_Tugas", "")).lower()
+                                            and str(x.get("Judul_Tugas", "")).strip() == str(_t_nk.get("Judul_Tugas", "")).strip()
+                                            and str(x.get("Mapel", "")).strip() == str(_t_nk.get("Mapel", "")).strip()
+                                            and str(x.get("Tanggal", ""))[:10] == str(_t_nk.get("Tanggal", ""))[:10]] or [_t_nk]
+                            _ok_n = 0
+                            for _x in _targets:
+                                if simpan_kunci_lampiran_tugas(get_worksheet("Tugas_Sesi_Siswa_v2"), _x.get("ID_Tugas"), _lamp,
+                                                               _tampil_nk.startswith("Ya"), mode_tugas(_x)):
+                                    _ok_n += 1
+                        st.session_state["_pesan_kunci_lamp"] = f"✅ Kunci tersimpan untuk {_ok_n} tugas siswa."
+                        st.rerun()
+                    except Exception as _e:
+                        st.error(f"Gagal menyimpan kunci: {_e}")
+                if _ada_kunci and c_nk2.button("🗑️ Hapus kunci gambar", key=f"nk_hapus_{_id_nk}"):
+                    try:
+                        simpan_kunci_lampiran_tugas(get_worksheet("Tugas_Sesi_Siswa_v2"), _id_nk, [], False, mode_tugas(_t_nk))
+                        st.session_state["_pesan_kunci_lamp"] = "Kunci gambar dihapus."
+                        st.rerun()
+                    except Exception as _e:
+                        st.error(f"Gagal menghapus: {_e}")
+                _pesan_kl = st.session_state.pop("_pesan_kunci_lamp", None)
+                if _pesan_kl:
+                    st.success(_pesan_kl)
         _tugas_kunci = [t for t in semua_tugas if "batal" not in str(t.get("Status_Tugas", "")).lower()
                         and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[0]
                         and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[1] == TASK_MODE_ONLINE]
@@ -6915,22 +7145,49 @@ def tampilkan_kelola_tugas_siswa(nama_pantau, tutor_id):
             with st.expander("🖨️ Cetak tugas online (PDF / Word)"):
                 tampilkan_cetak_tugas(_tugas_kunci)
         if bisa_batal:
-            with st.expander("🚫 Batalkan tugas"):
-                peta_batal = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {t.get('Jenis_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in bisa_batal}
-                pilih_batal = st.selectbox("Pilih tugas:", list(peta_batal.keys()), key="kelola_batal_pilih")
-                _kode_batal = label_status(peta_batal[pilih_batal], status_pantau, nilai_pantau)[0]
+            with st.expander("🚫 Batalkan tugas", expanded=bool(st.session_state.get("_pesan_batal_siswa"))):
+                _pb = st.session_state.pop("_pesan_batal_siswa", None)
+                if _pb:
+                    (st.success if _pb[0] == "ok" else st.error)(_pb[1])
+                _ver_b = st.session_state.get("_ver_batal", 0)
+                peta_batal = {
+                    f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {t.get('Jenis_Tugas')} | "
+                    f"{str(t.get('Tanggal', ''))[:16]} | {t.get('ID_Tugas')}": t for t in reversed(bisa_batal)}
+                pilih_batal = st.selectbox("Pilih tugas:", list(peta_batal.keys()), key=f"kelola_batal_pilih_{_ver_b}")
+                _t_b = peta_batal[pilih_batal]
+                _id_b = str(_t_b.get("ID_Tugas", "")).strip()
+                _kode_batal = label_status(_t_b, status_pantau, nilai_pantau)[0]
+                _mirip = [x for x in bisa_batal
+                          if str(x.get("Judul_Tugas", "")).strip() == str(_t_b.get("Judul_Tugas", "")).strip()
+                          and str(x.get("Mapel", "")).strip() == str(_t_b.get("Mapel", "")).strip()]
+                if len(_mirip) > 1:
+                    st.warning(f"Ada {len(_mirip)} tugas dengan judul yang sama untuk siswa ini. Periksa jam dan ID tugas sebelum membatalkan.")
                 if _kode_batal in ("dikirim", "dinilai"):
                     st.warning("Siswa sudah mengirim jawaban. Tugas hanya disembunyikan; jawaban dan nilai tetap tersimpan, dan pemilik portal bisa memulihkannya.")
-                yakin_batal = st.checkbox("Saya yakin membatalkan tugas ini (siswa tidak akan melihatnya lagi).", key="kelola_batal_yakin")
-                if st.button("Batalkan tugas", disabled=not yakin_batal, key="kelola_batal_tombol"):
+                st.caption(f"Akan dibatalkan: **{_t_b.get('Judul_Tugas')}** untuk **{_t_b.get('Nama_Siswa')}** (ID {_id_b}).")
+                yakin_batal = st.checkbox("Saya yakin membatalkan tugas ini (siswa tidak akan melihatnya lagi).",
+                                          key=f"kelola_batal_yakin_{_ver_b}")
+                if st.button("Batalkan tugas", disabled=not yakin_batal, key=f"kelola_batal_tombol_{_ver_b}"):
                     try:
-                        if edit_tugas_terkirim(get_worksheet("Tugas_Sesi_Siswa_v2"),
-                                               peta_batal[pilih_batal].get("ID_Tugas"), {"Status_Tugas": "Dibatalkan"}):
-                            st.success("Tugas dibatalkan.")
+                        with st.spinner("Membatalkan tugas..."):
+                            _ws_b = get_worksheet("Tugas_Sesi_Siswa_v2")
+                            _ada = edit_tugas_terkirim(_ws_b, _id_b, {"Status_Tugas": "Dibatalkan"})
+                            _cek = None
+                            if _ada:
+                                _hdr, _peta_seg = _peta_baris_tugas_segar(_ws_b)
+                                _cek = _peta_seg.get(_id_b, (0, ""))[1]
+                        if _ada and "batal" in str(_cek).lower():
+                            st.session_state["_pesan_batal_siswa"] = (
+                                "ok", f"✅ Dibatalkan: {_t_b.get('Judul_Tugas')} untuk {_t_b.get('Nama_Siswa')} (ID {_id_b}). Siswa tidak lagi melihatnya.")
+                            st.session_state["_ver_batal"] = _ver_b + 1
                             st.rerun()
+                        elif _ada:
+                            st.error(f"Status di Sheets tetap '{_cek}'. Tugas belum batal; coba lagi atau hubungi pengelola.")
                         else:
                             st.error("Tugas tidak ditemukan di sheet.")
                     except Exception as _e:
+                        if _e.__class__.__name__ in ("RerunException", "StopException"):
+                            raise
                         st.error(f"Gagal membatalkan: {_e}")
     except Exception as e:
         st.error(f"Data tugas siswa belum dapat ditampilkan: {e}")
@@ -6943,6 +7200,32 @@ def _tampilkan_kunci_semua(daftar_soal, tingkat="kp"):
         st.markdown(f"**{i}.** Kunci: {kunci}")
         if tingkat == "kp" and str(soal.get("Pembahasan", "") or "").strip():
             st.caption("📖 " + rapikan_rumus(soal.get("Pembahasan")))
+
+
+def petunjuk_bentuk(bentuk):
+    """Ikon dan petunjuk singkat cara menjawab menurut bentuk soal (seragam untuk semua sumber soal)."""
+    b = str(bentuk or "").casefold()
+    if "pgk mcma" in b or "kompleks" in b:
+        return "☑️", "Centang SEMUA jawaban yang benar (boleh lebih dari satu)", "#7c3aed"
+    if "pgk kategori" in b:
+        return "🗂️", "Pilih satu kategori yang tepat", "#0e7490"
+    if "pilihan ganda" in b:
+        return "🔘", "Pilih SATU jawaban yang paling tepat", "#1d4ed8"
+    if "menjodohkan" in b:
+        return "🔗", "Pasangkan: pilih huruf yang cocok untuk setiap butir", "#b45309"
+    if "benar" in b:
+        return "✅", "Pilih Benar atau Salah", "#15803d"
+    if "isian" in b or "jawaban singkat" in b:
+        return "✍️", "Ketik jawaban singkat", "#be185d"
+    return "📝", "Tulis jawabanmu dengan kalimat sendiri", "#be185d"
+
+
+def tampilkan_petunjuk_bentuk(bentuk):
+    ikon, teks, warna = petunjuk_bentuk(bentuk)
+    st.markdown(
+        f'<div style="display:inline-block;margin:2px 0 6px;padding:3px 10px;border-radius:999px;'
+        f'background:{warna}18;border:1px solid {warna}55;color:{warna};font-size:.86rem;font-weight:700">'
+        f'{ikon} {teks}</div>', unsafe_allow_html=True)
 
 
 def _tampilkan_soal_dan_jawaban(daftar_soal, jawaban, hasil, tugas=None):
@@ -6967,6 +7250,7 @@ def _tampilkan_soal_dan_jawaban(daftar_soal, jawaban, hasil, tugas=None):
         else:
             ikon, ket = "📝", "menunggu pemeriksaan tutor"
         st.markdown(f"{ikon} **Nomor {i}** · {ket}")
+        tampilkan_petunjuk_bentuk(soal.get("Bentuk_Soal", ""))
         teks = str(soal.get("Teks_Soal", "") or "").strip()
         if teks:
             tampil_soal_md(i, teks, st_w)
@@ -7908,6 +8192,7 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                 def _update_answer(question_no=i, widget_key=qkey, tid=task_id):
                     _simpan_satu(st.session_state.get(widget_key, ""), question_no, tid)
 
+                tampilkan_petunjuk_bentuk(bentuk)
                 if "pgk mcma" in bentuk or "pilihan ganda kompleks" in bentuk:
                     default_m = old_answer.get(str(i), [])
                     if isinstance(default_m, str):
@@ -7918,8 +8203,16 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                     if not isinstance(default_m, list):
                         default_m = []
                     default_m = [x for x in default_m if x in opsi]
-                    st.multiselect(f"Pilih jawaban nomor {i}:", opsi, default=default_m,
-                                   key=qkey, on_change=_update_answer, disabled=terkunci)
+
+                    def _update_pgk(question_no=i, tid=task_id, qk=qkey, daftar=list(opsi)):
+                        _simpan_satu([o for j, o in enumerate(daftar) if st.session_state.get(f"{qk}_c{j}")], question_no, tid)
+
+                    dipilih_pgk = []
+                    for j, o in enumerate(opsi):
+                        if st.checkbox(rapikan_rumus(o), value=(o in default_m), key=f"{qkey}_c{j}",
+                                       on_change=_update_pgk, disabled=terkunci):
+                            dipilih_pgk.append(o)
+                    st.session_state[qkey] = dipilih_pgk
                 elif "pgk kategori" in bentuk:
                     tersimpan = old_answer.get(str(i))
                     st.radio(f"Pilih kategori nomor {i}:", opsi, format_func=rapikan_rumus,
@@ -7937,8 +8230,13 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                     if not kiri or not kanan:
                         st.warning("Data pasangan belum valid.")
                     else:
-                        st.caption("Pilih pasangan yang sesuai untuk setiap item.")
-                        st.write("**Pilihan Kolom B:** " + " · ".join(f"{k}. {v}" for k, v in kanan.items()))
+                        _generik_b = all(str(v).startswith("Pilihan ") for v in kanan.values())
+                        _generik_a = all(str(v).startswith("Butir ") for v in kiri.values())
+                        if not _generik_b:
+                            st.markdown("**Pilihan di kolom kanan:**  \n" + "  \n".join(
+                                f"**{k}.** {rapikan_rumus(v)}" for k, v in kanan.items()))
+                        else:
+                            st.caption("Pilihan A–" + list(kanan.keys())[-1] + " ada pada soal di atas.")
                         jawaban_lama = old_answer.get(str(i), {})
                         if isinstance(jawaban_lama, str):
                             try:
@@ -7951,27 +8249,39 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                         def _update_pasangan(question_no=i, tid=task_id, qk=qkey, kodes=list(kiri.keys())):
                             jwb = {}
                             for kd in kodes:
-                                v = st.session_state.get(f"{qk}_{kd}", "— Pilih —")
-                                jwb[kd] = "" if v == "— Pilih —" else v
+                                v = st.session_state.get(f"{qk}_r_{kd}")
+                                jwb[kd] = "" if v is None else v
                             _simpan_satu(jwb, question_no, tid)
 
                         jawaban_pasangan = {}
+                        kode_kanan = list(kanan.keys())
                         for kode_kiri, teks_kiri in kiri.items():
-                            pilihan = ["— Pilih —"] + list(kanan.keys())
-                            nilai_lama = str(jawaban_lama.get(kode_kiri, "— Pilih —")) or "— Pilih —"
-                            pilihan_aktif = st.selectbox(
-                                f"{kode_kiri}. {teks_kiri}", pilihan,
-                                index=pilihan.index(nilai_lama) if nilai_lama in pilihan else 0,
-                                format_func=lambda x, d=kanan: x if x == "— Pilih —" else f"{x}. {d[x]}",
-                                key=f"{qkey}_{kode_kiri}", on_change=_update_pasangan, disabled=terkunci)
-                            jawaban_pasangan[kode_kiri] = "" if pilihan_aktif == "— Pilih —" else pilihan_aktif
+                            st.markdown(f"**{kode_kiri}.** " + ("" if _generik_a else rapikan_rumus(teks_kiri)))
+                            nilai_lama = str(jawaban_lama.get(kode_kiri, "") or "")
+                            if len(kode_kanan) <= 8:
+                                pilihan_aktif = st.radio(
+                                    f"Pasangan butir {kode_kiri}", kode_kanan, horizontal=True,
+                                    index=kode_kanan.index(nilai_lama) if nilai_lama in kode_kanan else None,
+                                    key=f"{qkey}_r_{kode_kiri}", label_visibility="collapsed",
+                                    on_change=_update_pasangan, disabled=terkunci)
+                            else:
+                                pilihan_aktif = st.selectbox(
+                                    f"Pasangan butir {kode_kiri}", kode_kanan,
+                                    index=kode_kanan.index(nilai_lama) if nilai_lama in kode_kanan else None,
+                                    key=f"{qkey}_r_{kode_kiri}", label_visibility="collapsed",
+                                    on_change=_update_pasangan, disabled=terkunci)
+                            jawaban_pasangan[kode_kiri] = "" if pilihan_aktif is None else pilihan_aktif
                         st.session_state[qkey] = jawaban_pasangan
                 elif "benar" in bentuk:
                     nilai_default = old_answer.get(str(i))
                     pilihan_bs = ["Benar", "Salah"]
                     st.radio(f"Jawaban nomor {i}:", pilihan_bs,
+                             format_func=lambda x: "✅ Benar" if x == "Benar" else "❌ Salah",
                              index=pilihan_bs.index(nilai_default) if nilai_default in pilihan_bs else None,
                              horizontal=True, key=qkey, on_change=_update_answer, disabled=terkunci)
+                elif "isian" in bentuk or "jawaban singkat" in bentuk:
+                    st.text_input(f"Jawaban nomor {i}:", value=str(old_answer.get(str(i), "")),
+                                  key=qkey, on_change=_update_answer, disabled=terkunci)
                 else:
                     st.text_area(f"Jawaban nomor {i}:", value=str(old_answer.get(str(i), "")),
                                  key=qkey, on_change=_update_answer, disabled=terkunci)
@@ -8190,7 +8500,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "29-11-2026 · Unggah opsional kecuali offline v23"
+VERSI_KODE = "30-11-2026 · Perbaikan tombol Terapkan & Batalkan v26"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -8501,6 +8811,10 @@ if peran == "🎓 Siswa":
                     nama_tutor_nilai = tg.get("Tutor") or n.get("Tutor") or "-"
                     waktu_nilai = n.get("Tanggal_Penilaian", n.get("Waktu_Penilaian", "-"))
                     st.caption(f"Diperiksa oleh {nama_tutor_nilai} · {waktu_nilai}")
+                    try:
+                        tampilkan_kunci_lampiran_siswa(tg)
+                    except Exception:
+                        pass
                     try:
                         _soal_n, _mode_n = buka_soal_dan_mode(tg.get("Soal_JSON", ""), tg.get("Jenis_Tugas", ""))
                         if _soal_n and _mode_n == TASK_MODE_ONLINE:
@@ -9667,6 +9981,11 @@ elif peran == "🔒 Pengajar / Tutor":
                                         st.error(f"Pekerjaan belum aman tersimpan. Periksa koneksi Google Sheets: {exc}")
                             else:
                                 st.caption("✓ Pekerjaan tersimpan.")
+                            if st.button("💾 Simpan pekerjaan sekarang", key=f"_simpan_sekarang_{k}"):
+                                st.session_state[f"_nazma_form_autosave_ts_{recovery_key}"] = 0
+                                st.session_state.pop(hash_session_key, None)
+                                st.rerun()
+                            st.caption("Bila aplikasi tertutup sendiri: masuk lagi, pilih siswa yang sama, lalu tekan ↩ Lanjutkan pekerjaan terakhir.")
                         elif st.session_state.get(recovery_key):
                             st.caption("Pekerjaan sebelumnya masih tersimpan sampai Ibu memilih mulai baru atau memindahkannya ke daftar draft.")
 
@@ -10492,7 +10811,7 @@ elif peran == "🔒 Pengajar / Tutor":
                             f"• **{_nama_k(k)[0]}** · {_nama_k(k)[1]} · nilai {_peta_k[k].get('Nilai')} → "
                             f"_{TINGKAT_TAMPIL[baca_tingkat_tampil(info_tgs.get(str(_peta_k[k].get('ID_Penugasan', '')).strip(), {}))]}_"
                             for k in _tampil_k) or "Tidak ada yang cocok dengan pencarian.")
-                        _dipilih_a = st.multiselect("Pilih anak (boleh banyak):", _tampil_k, key="auto_pilih",
+                        _dipilih_a = st.multiselect("Pilih anak (boleh banyak):", _tampil_k, key=f"auto_pilih_{st.session_state.get('_auto_ver', 0)}",
                                                     format_func=lambda k: f"{_nama_k(k)[0]} · {_nama_k(k)[1]} · nilai {_peta_k[k].get('Nilai')}")
                         _tingkat_a = st.radio("Anak melihat:", list(TINGKAT_TAMPIL), format_func=lambda k: TINGKAT_TAMPIL[k], key="auto_tingkat")
                         if st.button(f"💾 Terapkan ke {len(_dipilih_a)} anak", disabled=not _dipilih_a, key="auto_terapkan"):
@@ -10514,7 +10833,7 @@ elif peran == "🔒 Pengajar / Tutor":
                                     f"✅ {_ok} anak diperbarui: {TINGKAT_TAMPIL[_tingkat_a]}. "
                                     "Anak melihatnya setelah membuka ulang tugas atau menekan 🔄 Muat ulang data.")
                                 if not _gagal:
-                                    st.session_state["auto_pilih"] = []
+                                    st.session_state["_auto_ver"] = st.session_state.get("_auto_ver", 0) + 1
                                     st.rerun()
                                 else:
                                     st.success(st.session_state.pop("_pesan_auto_tampil"))
