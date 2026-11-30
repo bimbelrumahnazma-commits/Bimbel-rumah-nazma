@@ -4244,6 +4244,8 @@ def tampilkan_koleksi_soal(tutor):
     if jenis == "konversi":
         with st.expander("➕ Tambah soal baru (konverter otomatis)", expanded=False):
             tampilkan_konverter_bank_soal("tutor")
+        with st.expander("📖 Lengkapi pembahasan soal lama", expanded=False):
+            tampilkan_lengkapi_pembahasan("tutor")
         st.markdown("#### Soal di Bank Soal")
         try:
             bank = get_bank_soal()
@@ -5663,6 +5665,137 @@ def _tulis_baris_bank(ws_bank, baris_tulis, jumlah_kolom):
     return awal, akhir
 
 
+_RE_KODE_BAHAS = re.compile(r"^\s*[\[(]?\s*(BS-[A-Za-z0-9]{4,12})\s*[\])]?\s*[:.\-–)]?\s*(.*)$", re.I)
+
+
+def parse_tempel_pembahasan(teks):
+    """Teks 'BS-XXXX: pembahasan' (boleh bersambung beberapa baris) -> daftar (kode, pembahasan). Kode ganda: yang terakhir dipakai."""
+    hasil, kode, buf = {}, None, []
+    def _tutup():
+        if kode is not None:
+            isi = re.sub(r"^\s*(pembahasan|penjelasan)\s*[:=]\s*", "", " ".join(x for x in buf if x.strip()).strip(), flags=re.I).strip()
+            hasil[kode] = isi
+    for baris in str(teks or "").splitlines():
+        m = _RE_KODE_BAHAS.match(baris)
+        if m:
+            _tutup()
+            kode, buf = m.group(1).upper(), [m.group(2).strip()]
+        elif kode is not None:
+            buf.append(baris.strip())
+    _tutup()
+    return hasil
+
+
+def _soal_untuk_salin(r):
+    """Satu soal bank sebagai teks pendek agar mudah disalin untuk dibuatkan pembahasannya."""
+    opsi = str(r.get("Opsi_Jawaban", "") or "").strip()
+    baris = [f"[{str(r.get('Kode_Soal', '')).strip()}] {pisah_wacana(r.get('Teks_Soal', ''))[1].strip()}"]
+    if opsi.startswith("{"):
+        baris.append("(menjodohkan) " + opsi[:600])
+    elif opsi:
+        for h, o in zip("ABCDEFGH", opsi.split("|")):
+            baris.append(f"   {h}. {o.strip()}")
+    baris.append("Kunci: " + str(r.get("Kunci_Jawaban", "") or "").strip()[:300])
+    return "\n".join(baris)
+
+
+def tampilkan_lengkapi_pembahasan(konteks="owner"):
+    """Isi kolom Pembahasan untuk soal yang sudah ada di bank, dicocokkan lewat Kode_Soal."""
+    k = f"lp_{konteks}"
+    ver = st.session_state.get(f"{k}_ver", 0)
+    _pesan = st.session_state.pop(f"{k}_pesan", "")
+    if _pesan:
+        (st.success if _pesan.split()[0] == _pesan.split()[2] else st.warning)(_pesan)
+    st.caption("Untuk soal lama yang pembahasannya kosong. Salin daftar soal di bawah, minta dibuatkan pembahasan, "
+               "lalu tempel kembali dengan format  BS-XXXXXXXX: pembahasan.")
+    try:
+        ws = get_worksheet("Bank_Soal_Master")
+        baris_bank = [r for r in baca_records_aman(ws) if _soal_aktif(r)]
+    except Exception as exc:
+        st.error(f"Bank soal belum dapat dibuka: {exc}")
+        return
+    peta_paket = {}
+    for r in baris_bank:
+        nama = " | ".join(x for x in (str(r.get("Mapel", "")).strip(), str(r.get("Kelas", "")).strip(),
+                                       str(r.get("Bab_Atau_Topik", "")).strip()) if x) or "(tanpa paket)"
+        peta_paket.setdefault(nama, []).append(r)
+    if not peta_paket:
+        st.info("Belum ada soal di bank.")
+        return
+    def _kosong(r):
+        return not str(r.get("Pembahasan", "") or "").strip()
+    label = {n: f"{n}  ({sum(1 for r in v if _kosong(r))} dari {len(v)} soal belum ada pembahasan)" for n, v in peta_paket.items()}
+    pilih = st.selectbox("Paket:", sorted(peta_paket), format_func=lambda n: label[n], key=f"{k}_paket_{ver}")
+    isi = peta_paket[pilih]
+    kosong = [r for r in isi if _kosong(r)]
+    if kosong:
+        st.markdown(f"**1) Salin {len(kosong)} soal ini** (ikon salin di pojok kanan atas kotak):")
+        st.code("\n\n".join(_soal_untuk_salin(r) for r in kosong), language="text")
+    else:
+        st.success("Semua soal di paket ini sudah punya pembahasan.")
+    st.markdown("**2) Tempel pembahasan:**")
+    teks = st.text_area("Format: BS-XXXXXXXX: pembahasan (satu soal satu blok)", height=220, key=f"{k}_teks_{ver}")
+    timpa = st.checkbox("Timpa pembahasan yang sudah ada", key=f"{k}_timpa_{ver}")
+    if not teks.strip():
+        return
+    tempel = parse_tempel_pembahasan(teks)
+    if not tempel:
+        st.warning("Tidak ada kode soal (BS-...) yang terbaca. Awali tiap pembahasan dengan kodenya.")
+        return
+    peta_bank = {str(r.get("Kode_Soal", "")).strip().upper(): r for r in baris_bank}
+    tabel, siap = [], {}
+    for kode, bahas in tempel.items():
+        r = peta_bank.get(kode)
+        if r is None:
+            status = "❌ kode tidak ditemukan"
+        elif not bahas:
+            status = "❌ pembahasan kosong"
+        elif len(bahas) > BATAS_SEL_SHEETS:
+            status = "❌ terlalu panjang"
+        elif not _kosong(r) and not timpa:
+            status = "⏭️ sudah ada (dilewati)"
+        else:
+            status = "✅ siap" if _kosong(r) else "✅ timpa"
+            siap[kode] = rapikan_rumus(bahas)
+        tabel.append({"Kode": kode, "Status": status,
+                      "Soal": pisah_wacana((r or {}).get("Teks_Soal", ""))[1][:60] if r else "",
+                      "Pembahasan": bahas[:80]})
+    st.dataframe(pd.DataFrame(tabel), use_container_width=True, hide_index=True)
+    st.caption("Cocokkan kolom Soal dengan pembahasannya sebelum menyimpan.")
+    if siap and st.button(f"💾 Simpan {len(siap)} pembahasan", type="primary", key=f"{k}_simpan_{ver}"):
+        try:
+            with st.spinner("Menyimpan pembahasan..."):
+                nilai = ws.get_all_values()
+                header = list(nilai[0]) if nilai else []
+                if "Kode_Soal" not in header:
+                    raise ValueError("kolom Kode_Soal tidak ditemukan di Bank_Soal_Master")
+                if "Pembahasan" not in header:
+                    _panggil_sheets_dengan_retry_429(ws.update_cell, 1, len(header) + 1, "Pembahasan")
+                    header.append("Pembahasan")
+                kol_kode, kol_bahas = header.index("Kode_Soal"), header.index("Pembahasan") + 1
+                huruf = re.sub(r"\d+", "", gspread.utils.rowcol_to_a1(1, kol_bahas))
+                data, dipakai = [], set()
+                for no, baris in enumerate(nilai[1:], 2):
+                    kd = str(baris[kol_kode]).strip().upper() if len(baris) > kol_kode else ""
+                    if kd in siap and kd not in dipakai:
+                        data.append({"range": f"{huruf}{no}", "values": [[siap[kd]]]})
+                        dipakai.add(kd)
+                if not data:
+                    raise ValueError("tidak ada baris yang cocok")
+                _panggil_sheets_dengan_retry_429(ws.batch_update, data, value_input_option="RAW")
+                _baca_values_cache.clear()
+                segar = baca_records_aman(ws, refresh=True)
+                ok = sum(1 for r in segar if str(r.get("Kode_Soal", "")).strip().upper() in dipakai
+                         and str(r.get("Pembahasan", "") or "").strip())
+            st.session_state[f"{k}_pesan"] = (f"{ok} dari {len(siap)} pembahasan tersimpan dan terverifikasi."
+                                              if ok == len(siap) else
+                                              f"Hanya {ok} dari {len(siap)} pembahasan terbaca setelah disimpan. Periksa kolom Pembahasan di sheet.")
+            st.session_state[f"{k}_ver"] = ver + 1
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Pembahasan belum tersimpan: {exc}")
+
+
 def tampilkan_konverter_bank_soal(konteks="owner"):
     """UI konverter: tempel soal -> periksa hasil konversi -> simpan ke Bank_Soal_Master."""
     k = f"bk_{konteks}"
@@ -5776,9 +5909,17 @@ def tampilkan_konverter_bank_soal(konteks="owner"):
             "Bentuk": b["Bentuk_Soal"], "Soal": pisah_wacana(b["Teks_Soal"])[1][:80],
             "Bacaan": "📖" if pisah_wacana(b["Teks_Soal"])[0] else "",
             "Pilihan": b["Opsi_Jawaban"], "Kunci": b["Kunci_Jawaban"],
+            "Bahas": "✅" if str(b.get("Pembahasan", "")).strip() else "—",
             "Catatan": "; ".join(_masalah_efektif(b) + b["_catatan"]),
         } for i, b in enumerate(baris_hasil, 1)
     ]), use_container_width=True, hide_index=True)
+    _tanpa_bahas = sum(1 for b in siap if not str(b.get("Pembahasan", "")).strip())
+    if siap and _tanpa_bahas == len(siap):
+        st.warning("Tidak ada pembahasan yang terbaca. Pastikan tiap soal punya baris 'Pembahasan:' bila ingin ditampilkan ke siswa.")
+    elif _tanpa_bahas:
+        st.caption(f"{_tanpa_bahas} dari {len(siap)} soal belum punya pembahasan (kolom Bahas bertanda —).")
+    if siap and "Pembahasan" not in (hasil.get("headers") or []):
+        st.caption("ℹ️ Kolom Pembahasan belum ada di Bank_Soal_Master; akan ditambahkan otomatis saat disimpan.")
     if len(siap) < len(baris_hasil):
         st.caption("Soal bertanda ❌ tidak ikut disimpan; alasannya tertulis di kolom Status. Perbaiki teks tempelan lalu tekan Konversi lagi.")
     if siap and not hasil["umum"]:
@@ -8521,7 +8662,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "30-11-2026 · Pembahasan untuk tutor v27"
+VERSI_KODE = "30-11-2026 · Lengkapi pembahasan v28"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -11646,6 +11787,8 @@ elif peran == "👑 Pengelola / Owner (Mbak Fatimah)":
             st.markdown("---")
             st.subheader("📥 Tambah soal ke Bank Soal (otomatis rapi)")
             tampilkan_konverter_bank_soal("owner")
+            with st.expander("📖 Lengkapi pembahasan soal lama", expanded=False):
+                tampilkan_lengkapi_pembahasan("owner")
             try:
                 tampilkan_pembersih_bank([x for x in baca_records_aman(get_worksheet("Bank_Soal_Master")) if _soal_aktif(x)])
             except Exception as e:
