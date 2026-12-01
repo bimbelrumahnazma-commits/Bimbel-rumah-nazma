@@ -3322,11 +3322,462 @@ def hapus_soal_bank_nonaktif(daftar_kode):
     return len(baris)
 
 
+# ---------------------------------------------------------------------------
+# v29: Kelola soal per paket (nonaktifkan, pindahkan, ganti nama paket)
+# ---------------------------------------------------------------------------
+def _rapi_spasi(x):
+    return re.sub(r"\s+", " ", str(x or "")).strip()
+
+
+def _bab_mirip_soal(nama):
+    """Kolom Bab yang isinya tampak seperti kalimat soal (bukan nama paket)."""
+    n = _rapi_spasi(nama)
+    return len(n) > 90 or "___" in n or n.endswith(("?", "...", "…")) or n.count(" ") >= 14
+
+
+def kelompok_paket_bank(rows):
+    """Kelompokkan soal AKTIF per (mapel, kelas, bab). Baris tanpa bab dan baris yang babnya
+    berisi kalimat soal dipisahkan ke kelompok peringatan. Kunci kelompok berupa string stabil."""
+    grup = {}
+    for r in rows:
+        if not _soal_aktif(r):
+            continue
+        bab = _rapi_spasi(r.get("Bab_Atau_Topik"))
+        mapel, kelas = _rapi_spasi(r.get("Mapel")), _rapi_spasi(r.get("Kelas"))
+        if not bab:
+            kunci = ("tanpa", mapel.casefold(), kelas.casefold(), "")
+            label = f"⚠️ Tanpa paket | {mapel or '-'} | {kelas or '-'}"
+            jenis = "tanpa"
+        elif _bab_mirip_soal(bab):
+            kunci, label, jenis = ("mirip", "", "", ""), "⚠️ Bab berisi kalimat soal", "mirip"
+        else:
+            kunci = ("paket", mapel.casefold(), kelas.casefold(), _paket_norm(bab))
+            label, jenis = " | ".join(x for x in (mapel, kelas, bab) if x), "paket"
+        g = grup.setdefault("\x1f".join(kunci), {"label": label, "jenis": jenis, "mapel": mapel,
+                                                 "kelas": kelas, "bab": bab, "rows": []})
+        g["rows"].append(r)
+    return grup
+
+
+def _cocok_paket(r, mapel, kelas, norm_bab):
+    return (_rapi_spasi(r.get("Mapel")).casefold() == _rapi_spasi(mapel).casefold()
+            and _rapi_spasi(r.get("Kelas")).casefold() == _rapi_spasi(kelas).casefold()
+            and _paket_norm(r.get("Bab_Atau_Topik")) == norm_bab)
+
+
+def hitung_baris_paket(rows, mapel, kelas, norm_bab):
+    """(jumlah aktif, jumlah nonaktif) pada paket tersebut."""
+    cocok = [r for r in rows if _cocok_paket(r, mapel, kelas, norm_bab)]
+    aktif = sum(1 for r in cocok if _soal_aktif(r))
+    return aktif, len(cocok) - aktif
+
+
+def pindah_paket_soal_bank(daftar_kode, nama_baru):
+    """Isi kolom Bab_Atau_Topik untuk Kode_Soal tertentu (data segar). Mengembalikan jumlah baris diubah."""
+    ws = get_worksheet("Bank_Soal_Master")
+    data = ws.get_all_values()
+    h = [str(x).strip() for x in data[0]] if data else []
+    for wajib in ("Kode_Soal", "Bab_Atau_Topik"):
+        if wajib not in h:
+            raise ValueError(f"kolom {wajib} tidak ada di Bank_Soal_Master")
+    i_kode, i_bab = h.index("Kode_Soal"), h.index("Bab_Atau_Topik")
+    target = {str(k).strip() for k in daftar_kode}
+    pembaruan = [{"range": gspread.utils.rowcol_to_a1(n, i_bab + 1), "values": [[nama_baru]]}
+                 for n, row in enumerate(data[1:], start=2)
+                 if i_kode < len(row) and str(row[i_kode]).strip() in target]
+    if pembaruan:
+        _panggil_sheets_dengan_retry_429(ws.batch_update, pembaruan, value_input_option="RAW")
+        _baca_values_cache.clear()
+    return len(pembaruan)
+
+
+def ganti_nama_paket_bank(mapel, kelas, norm_lama, nama_baru):
+    """Ganti Bab_Atau_Topik pada SEMUA baris (aktif dan nonaktif) paket itu. Mengembalikan jumlah baris."""
+    ws = get_worksheet("Bank_Soal_Master")
+    data = ws.get_all_values()
+    h = [str(x).strip() for x in data[0]] if data else []
+    for wajib in ("Bab_Atau_Topik", "Mapel", "Kelas"):
+        if wajib not in h:
+            raise ValueError(f"kolom {wajib} tidak ada di Bank_Soal_Master")
+    i_bab, i_mapel, i_kelas = h.index("Bab_Atau_Topik"), h.index("Mapel"), h.index("Kelas")
+    def _sel(row, i):
+        return row[i] if i < len(row) else ""
+    pembaruan = []
+    for n, row in enumerate(data[1:], start=2):
+        if (_rapi_spasi(_sel(row, i_mapel)).casefold() == _rapi_spasi(mapel).casefold()
+                and _rapi_spasi(_sel(row, i_kelas)).casefold() == _rapi_spasi(kelas).casefold()
+                and _paket_norm(_sel(row, i_bab)) == norm_lama):
+            pembaruan.append({"range": gspread.utils.rowcol_to_a1(n, i_bab + 1), "values": [[nama_baru]]})
+    if pembaruan:
+        _panggil_sheets_dengan_retry_429(ws.batch_update, pembaruan, value_input_option="RAW")
+        _baca_values_cache.clear()
+    return len(pembaruan)
+
+
+def _kp_atur_pilihan(kodes):
+    st.session_state["kp_sel"] = set(kodes)
+    st.session_state["kp_edver"] = st.session_state.get("kp_edver", 0) + 1
+
+
+def _kp_selesai(jenis, teks):
+    st.session_state["kp_pesan"] = (jenis, teks)
+    st.session_state["kp_ver"] = st.session_state.get("kp_ver", 0) + 1
+    st.session_state["kp_sel"] = set()
+    st.rerun()
+
+
+def tampilkan_kelola_paket():
+    """Pilih satu paket -> centang soal -> nonaktifkan / pindahkan; atau ganti nama seluruh paket."""
+    ver = st.session_state.get("kp_ver", 0)
+    pesan = st.session_state.pop("kp_pesan", None)
+    if pesan:
+        (st.success if pesan[0] == "ok" else st.warning)(pesan[1])
+    try:
+        ws = get_worksheet("Bank_Soal_Master")
+        rows = baca_records_aman(ws)
+    except Exception as exc:
+        st.error(f"Gagal membaca bank: {exc}")
+        return
+    grup = kelompok_paket_bank(rows)
+    if not grup:
+        st.info("Tidak ada soal aktif di bank.")
+        return
+    urut = sorted(grup, key=lambda g: (0 if grup[g]["jenis"] != "paket" else 1, grup[g]["label"].casefold()))
+    st.caption("1) Pilih satu paket. 2) Centang soal yang ingin diubah. 3) Pilih aksi. "
+               "Paket bertanda ⚠️ berisi soal yang belum punya nama paket yang benar.")
+    pilih = st.selectbox("Paket:", urut, key=f"kp_paket_{ver}",
+                         format_func=lambda g: f"{grup[g]['label']} ({len(grup[g]['rows'])} soal)")
+    g = grup[pilih]
+    isi = g["rows"]
+    kode_isi = {str(r.get("Kode_Soal", "")).strip() for r in isi}
+    if st.session_state.get("kp_sel_paket") != pilih:
+        st.session_state["kp_sel_paket"] = pilih
+        _kp_atur_pilihan(set())
+    sel = {c for c in st.session_state.get("kp_sel", set()) if c in kode_isi}
+    st.session_state["kp_sel"] = sel
+    hh = hashlib.md5(pilih.encode("utf-8")).hexdigest()[:8]
+
+    cari = st.text_input("Cari kata atau kode di paket ini (opsional):", key=f"kp_cari_{ver}_{hh}")
+    def _teks(r):
+        return pisah_wacana(r.get("Teks_Soal", ""))[1]
+    tampil = [r for r in isi if not cari.strip()
+              or cari.strip().casefold() in (str(r.get("Kode_Soal", "")) + " " + _teks(r)).casefold()]
+    per_hal = 50
+    total_hal = max(1, -(-len(tampil) // per_hal))
+    hal = 1
+    if total_hal > 1:
+        hal = int(st.number_input(f"Halaman (1–{total_hal})", min_value=1, max_value=total_hal, value=1,
+                                  step=1, key=f"kp_hal_{ver}_{hh}"))
+    potong = tampil[(hal - 1) * per_hal: hal * per_hal]
+    st.caption(f"Menampilkan {len(potong)} dari {len(tampil)} soal sesuai pencarian.")
+    if potong:
+        df = pd.DataFrame([{
+            "Pilih": str(r.get("Kode_Soal", "")).strip() in sel,
+            "Kode": str(r.get("Kode_Soal", "")).strip(),
+            "Soal": _teks(r)[:90],
+            "Kunci": str(r.get("Kunci_Jawaban", ""))[:40],
+        } for r in potong])
+        kunci_ed = f"kp_ed_{ver}_{st.session_state.get('kp_edver', 0)}_{hh}_{hal}_{hashlib.md5(cari.encode('utf-8')).hexdigest()[:6]}"
+        diedit = st.data_editor(df, hide_index=True, use_container_width=True, key=kunci_ed,
+                                disabled=["Kode", "Soal", "Kunci"],
+                                column_config={"Pilih": st.column_config.CheckboxColumn("Pilih")})
+        for kode, dipilih in zip(diedit["Kode"], diedit["Pilih"]):
+            (sel.add if dipilih else sel.discard)(kode)
+    kolom_a, kolom_b = st.columns(2)
+    kolom_a.button(f"☑️ Pilih semua hasil ({len(tampil)})", key=f"kp_semua_{ver}", on_click=_kp_atur_pilihan,
+                   args=({str(r.get('Kode_Soal', '')).strip() for r in tampil},))
+    kolom_b.button("⬜ Kosongkan pilihan", key=f"kp_kosong_{ver}", on_click=_kp_atur_pilihan, args=(set(),))
+    st.markdown(f"**Terpilih: {len(sel)} soal**")
+
+    st.markdown("---")
+    st.markdown("**🚫 Nonaktifkan soal terpilih**")
+    st.caption("Soal nonaktif hilang dari bank dan bisa dipulihkan. Tugas yang sudah dikirim memakai salinan soal sendiri.")
+    yakin = st.checkbox(f"Saya yakin menonaktifkan {len(sel)} soal.", key=f"kp_yakin_{ver}")
+    if st.button("🚫 Nonaktifkan terpilih", disabled=not (sel and yakin), key=f"kp_nonaktif_{ver}"):
+        try:
+            with st.spinner("Menyimpan..."):
+                n = ubah_status_soal_bank(sorted(sel), "Nonaktif")
+            _kp_selesai("ok", f"{n} soal dinonaktifkan.")
+        except Exception as exc:
+            st.error(f"Gagal: {exc}")
+
+    st.markdown("---")
+    st.markdown("**📦 Pindahkan soal terpilih ke paket lain**")
+    nama_ada = sorted({_rapi_spasi(x["bab"]) for x in grup.values() if x["jenis"] == "paket"}, key=str.casefold)
+    tujuan_pilih = st.selectbox("Pilih paket yang sudah ada:", [""] + nama_ada, key=f"kp_tujuan_{ver}",
+                                format_func=lambda x: "— pilih —" if not x else x)
+    tujuan_ketik = st.text_input("…atau ketik nama paket baru:", key=f"kp_tujuan_baru_{ver}")
+    tujuan = _rapi_spasi(tujuan_ketik) or tujuan_pilih
+    if tujuan and len(tujuan) > 120:
+        st.error("Nama paket terlalu panjang (maksimal 120 karakter).")
+        tujuan = ""
+    if st.button(f"📦 Pindahkan {len(sel)} soal ke «{tujuan or '…'}»", disabled=not (sel and tujuan),
+                 key=f"kp_pindah_{ver}"):
+        try:
+            with st.spinner("Menyimpan..."):
+                n = pindah_paket_soal_bank(sorted(sel), tujuan)
+                segar = baca_records_aman(ws, refresh=True)
+                ok = sum(1 for r in segar if str(r.get("Kode_Soal", "")).strip() in sel
+                         and _paket_norm(r.get("Bab_Atau_Topik")) == _paket_norm(tujuan))
+            _kp_selesai("ok" if ok == n else "warn",
+                        f"{ok} dari {n} soal sudah berada di paket «{tujuan}» (terverifikasi).")
+        except Exception as exc:
+            st.error(f"Gagal: {exc}")
+
+    if g["jenis"] == "paket":
+        st.markdown("---")
+        with st.expander("✏️ Ganti nama seluruh paket ini", expanded=False):
+            norm_lama = _paket_norm(g["bab"])
+            a, n_non = hitung_baris_paket(rows, g["mapel"], g["kelas"], norm_lama)
+            baru = _rapi_spasi(st.text_input("Nama paket baru:", value=g["bab"], key=f"kp_nama_baru_{ver}_{hh}"))
+            st.caption(f"Akan mengubah {a} soal aktif dan {n_non} soal nonaktif pada {g['mapel'] or '-'} | {g['kelas'] or '-'}.")
+            bentrok = [x for k2, x in grup.items() if k2 != pilih and x["jenis"] == "paket"
+                       and _paket_norm(x["bab"]) == _paket_norm(baru)
+                       and x["mapel"].casefold() == g["mapel"].casefold() and x["kelas"].casefold() == g["kelas"].casefold()]
+            gabung_ok = True
+            if bentrok and _paket_norm(baru) != norm_lama:
+                st.warning(f"Nama «{baru}» sudah dipakai paket lain ({len(bentrok[0]['rows'])} soal). "
+                           "Melanjutkan akan MENGGABUNGKAN kedua paket; soal kembar mungkin muncul.")
+                gabung_ok = st.checkbox("Ya, gabungkan paket.", key=f"kp_gabung_{ver}_{hh}")
+            if len(baru) > 120:
+                st.error("Nama paket terlalu panjang (maksimal 120 karakter).")
+                baru = ""
+            ubah = bool(baru) and baru != g["bab"] and gabung_ok
+            if st.button("💾 Simpan nama baru", disabled=not ubah, key=f"kp_rename_{ver}_{hh}"):
+                try:
+                    with st.spinner("Menyimpan..."):
+                        n = ganti_nama_paket_bank(g["mapel"], g["kelas"], norm_lama, baru)
+                        segar = baca_records_aman(ws, refresh=True)
+                        ok = sum(1 for r in segar if _cocok_paket(r, g["mapel"], g["kelas"], _paket_norm(baru)))
+                    _kp_selesai("ok" if ok >= n else "warn",
+                                f"{n} soal berganti ke paket «{baru}» ({ok} terbaca setelah disimpan).")
+                except Exception as exc:
+                    st.error(f"Gagal: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# v29: Ganti nama siswa (Owner) di semua sheet yang menyimpan nama
+# ---------------------------------------------------------------------------
+_SHEET_NAMA_DIABAIKAN = {"Data_Siswa", "Bank_Soal_Master"}
+
+
+def _kutip_sheet(judul):
+    return "'" + str(judul).replace("'", "''") + "'"
+
+
+def _huruf_kolom(i):
+    return re.sub(r"\d+", "", gspread.utils.rowcol_to_a1(1, i + 1))
+
+
+def ganti_nama_dalam_json_daftar(teks, nama_lama, nama_baru):
+    """Cell berisi daftar nama (JSON). Mengembalikan teks baru bila ada yang diganti, selain itu None."""
+    try:
+        daftar = json.loads(str(teks or "[]"))
+    except Exception:
+        return None
+    if not isinstance(daftar, list):
+        return None
+    kunci, ubah = _rapi_spasi(nama_lama).casefold(), False
+    hasil = []
+    for x in daftar:
+        if isinstance(x, str) and _rapi_spasi(x).casefold() == kunci:
+            hasil.append(nama_baru)
+            ubah = True
+        else:
+            hasil.append(x)
+    return json.dumps(hasil, ensure_ascii=False) if ubah else None
+
+
+def pindai_nama_siswa(nama_lama, id_siswa):
+    """Cari semua sel yang perlu diganti. Hanya membaca. Mengembalikan (rencana, kolom_nama_lain)."""
+    book = init_spreadsheet()
+    lembar = [w for w in book.worksheets() if w.title not in _SHEET_NAMA_DIABAIKAN]
+    resp = book.values_batch_get([f"{_kutip_sheet(w.title)}!1:1" for w in lembar])
+    vr = resp.get("valueRanges", [])
+    permintaan, meta, nama_lain = [], [], []
+    abaikan_nama = {"nama_file", "nama_tutor", "nama_template", "nama_tugas", "nama_ortu", "nama_pengguna"}
+    for w, v in zip(lembar, vr):
+        hdr = [str(x).strip() for x in (v.get("values") or [[]])[0]]
+        i_id = next((i for i, x in enumerate(hdr) if x.casefold() == "id_siswa"), None)
+        for i, x in enumerate(hdr):
+            jenis = None
+            if x == "Nama_Siswa":
+                jenis = "nama"
+            elif x == "Daftar_Siswa":
+                jenis = "json"
+            elif w.title == "Akun_Pengguna" and x == "Nama_Pengguna" and i_id is not None:
+                jenis = "akun"
+            if jenis is None:
+                if "nama" in x.casefold() and x.casefold() not in abaikan_nama:
+                    nama_lain.append(f"{w.title}.{x}")
+                continue
+            meta.append((w.title, i, x, jenis, i_id))
+            permintaan.append(f"{_kutip_sheet(w.title)}!{_huruf_kolom(i)}:{_huruf_kolom(i)}")
+            permintaan.append(f"{_kutip_sheet(w.title)}!{_huruf_kolom(i_id)}:{_huruf_kolom(i_id)}" if i_id is not None else None)
+    rencana = []
+    if not meta:
+        return rencana, nama_lain
+    nyata = [r for r in permintaan if r]
+    hasil = book.values_batch_get(nyata).get("valueRanges", [])
+    peta, ptr = {}, 0
+    for r in nyata:
+        peta[r] = (hasil[ptr].get("values") or []) if ptr < len(hasil) else []
+        ptr += 1
+    kunci_lama = _rapi_spasi(nama_lama).casefold()
+    for (judul, i, kolom, jenis, i_id), r_nama, r_id in zip(meta, permintaan[0::2], permintaan[1::2]):
+        nilai = peta.get(r_nama, [])
+        ids = peta.get(r_id, []) if r_id else []
+        perubahan = []
+        for n, baris in enumerate(nilai, start=1):
+            if n == 1:
+                continue
+            sel = str(baris[0]).strip() if baris else ""
+            id_baris = str(ids[n - 1][0]).strip() if (r_id and n - 1 < len(ids) and ids[n - 1]) else ""
+            if jenis == "akun":
+                if id_baris == str(id_siswa).strip():
+                    perubahan.append((n, "{nama_baru}"))
+            elif jenis == "nama":
+                if _rapi_spasi(sel).casefold() == kunci_lama and (not id_baris or id_baris == str(id_siswa).strip()):
+                    perubahan.append((n, "{nama_baru}"))
+            else:
+                if sel and ganti_nama_dalam_json_daftar(sel, nama_lama, "{nama_baru}") is not None:
+                    perubahan.append((n, sel))
+        if perubahan:
+            rencana.append({"sheet": judul, "kolom": kolom, "indeks": i, "jenis": jenis, "perubahan": perubahan})
+    return rencana, nama_lain
+
+
+def terapkan_ganti_nama_siswa(rencana, id_siswa, nama_lama, nama_baru):
+    """Tulis perubahan: sheet riwayat dulu, Data_Siswa paling akhir (aman diulang bila terputus)."""
+    ringkas = []
+    for item in rencana:
+        ws = get_worksheet(item["sheet"])
+        pembaruan = []
+        for n, nilai in item["perubahan"]:
+            if item["jenis"] == "json":
+                baru = ganti_nama_dalam_json_daftar(nilai, nama_lama, nama_baru)
+                if baru is None:
+                    continue
+            else:
+                baru = nama_baru
+            pembaruan.append({"range": f"{_huruf_kolom(item['indeks'])}{n}", "values": [[baru]]})
+        if pembaruan:
+            _panggil_sheets_dengan_retry_429(ws.batch_update, pembaruan, value_input_option="RAW")
+        ringkas.append(f"{item['sheet']}: {len(pembaruan)} baris")
+    ws = get_worksheet("Data_Siswa")
+    data = ws.get_all_values()
+    h = [str(x).strip() for x in data[0]] if data else []
+    i_id = next((i for i, x in enumerate(h) if x.casefold() == "id_siswa"), None)
+    kol_nama = [i for i, x in enumerate(h) if x in ("Nama_Lengkap", "Nama_Siswa")]
+    if i_id is None or not kol_nama:
+        raise RuntimeError("Header ID atau nama di Data_Siswa tidak ditemukan.")
+    baris = next((n for n, row in enumerate(data[1:], start=2)
+                  if i_id < len(row) and str(row[i_id]).strip() == str(id_siswa).strip()), None)
+    if baris is None:
+        raise RuntimeError("ID siswa tidak ditemukan di Data_Siswa.")
+    _panggil_sheets_dengan_retry_429(
+        ws.batch_update,
+        [{"range": f"{_huruf_kolom(i)}{baris}", "values": [[nama_baru]]} for i in kol_nama],
+        value_input_option="RAW")
+    ringkas.append("Data_Siswa: 1 baris")
+    _baca_values_cache.clear()
+    try:
+        try:
+            ws_log = get_worksheet("Log_Ganti_Nama")
+        except gspread.WorksheetNotFound:
+            ws_log = init_spreadsheet().add_worksheet(title="Log_Ganti_Nama", rows="1000", cols="6")
+            ws_log.update(range_name="A1:F1", values=[["Waktu", "ID_Siswa", "Nama_Lama", "Nama_Baru", "Rincian", "Pelaku"]])
+        tulis_baris_di_bawah(ws_log, [waktu_lokal().strftime("%Y-%m-%d %H:%M:%S"), id_siswa, nama_lama, nama_baru,
+                                      "; ".join(ringkas), "Owner"])
+    except Exception:
+        ringkas.append("(log tidak tertulis)")
+    return ringkas
+
+
+def tampilkan_ganti_nama_siswa():
+    """Panel Owner: ganti nama siswa konsisten di semua sheet berdasarkan ID."""
+    pesan = st.session_state.pop("gn_pesan", None)
+    if pesan:
+        (st.success if pesan[0] == "ok" else st.warning)(pesan[1])
+    ver = st.session_state.get("gn_ver", 0)
+    st.caption("Mengubah nama di Data_Siswa dan semua sheet riwayat sekaligus (tugas, jurnal, evaluasi, catatan, akun login). "
+               "ID siswa tidak berubah. Username login tidak berubah. Siswa yang sedang login perlu masuk ulang. "
+               "Saran: buat salinan spreadsheet dulu.")
+    try:
+        ws = get_worksheet("Data_Siswa")
+        data = baca_records_aman(ws, refresh=True)
+    except Exception as exc:
+        st.error(f"Data_Siswa belum dapat dibuka: {exc}")
+        return
+    def _id(r):
+        return str(r.get("ID_SISWA", r.get("ID_Siswa", ""))).strip()
+    def _nm(r):
+        return _rapi_spasi(r.get("Nama_Lengkap", r.get("Nama_Siswa", "")))
+    daftar = [r for r in data if _id(r) and _nm(r)]
+    if not daftar:
+        st.info("Belum ada siswa.")
+        return
+    peta = {_id(r): r for r in daftar}
+    urut = sorted(peta, key=lambda i: _nm(peta[i]).casefold())
+    id_pilih = st.selectbox("Siswa:", urut, key=f"gn_siswa_{ver}",
+                            format_func=lambda i: f"{_nm(peta[i])} ({i}) {str(peta[i].get('Kelas', '')).strip()}")
+    nama_lama = _nm(peta[id_pilih])
+    nama_baru = _rapi_spasi(st.text_input("Nama baru:", value=nama_lama, key=f"gn_baru_{ver}_{id_pilih}"))
+    kembar_lama = [i for i, r in peta.items() if i != id_pilih and _nm(r).casefold() == nama_lama.casefold()]
+    pakai_baru = [i for i, r in peta.items() if i != id_pilih and _nm(r).casefold() == nama_baru.casefold()]
+    if not nama_baru:
+        st.error("Nama baru wajib diisi.")
+        return
+    if nama_baru == nama_lama:
+        st.caption("Ubah nama di kotak di atas, lalu tekan Periksa.")
+        return
+    if pakai_baru:
+        st.error(f"Nama «{nama_baru}» sudah dipakai siswa lain ({', '.join(pakai_baru)}).")
+        return
+    lanjut_kembar = True
+    if kembar_lama:
+        st.warning(f"Nama lama «{nama_lama}» juga dipakai siswa lain ({', '.join(kembar_lama)}). Sheet yang hanya menyimpan nama "
+                   "(tanpa ID) tidak bisa membedakan keduanya, jadi barisnya ikut berubah untuk kedua anak.")
+        lanjut_kembar = st.checkbox("Saya paham dan tetap lanjutkan.", key=f"gn_kembar_{ver}")
+    kunci_rencana = (id_pilih, nama_lama, nama_baru)
+    if st.button("🔍 Periksa dulu", key=f"gn_periksa_{ver}"):
+        try:
+            with st.spinner("Memindai semua sheet..."):
+                rencana, lain = pindai_nama_siswa(nama_lama, id_pilih)
+            st.session_state["gn_rencana"] = (kunci_rencana, rencana, lain)
+        except Exception as exc:
+            st.session_state.pop("gn_rencana", None)
+            st.error(f"Pemindaian gagal: {exc}")
+    tersimpan = st.session_state.get("gn_rencana")
+    if not tersimpan or tersimpan[0] != kunci_rencana:
+        return
+    _, rencana, lain = tersimpan
+    tabel = [{"Sheet": x["sheet"], "Kolom": x["kolom"], "Baris berubah": len(x["perubahan"])} for x in rencana]
+    tabel.append({"Sheet": "Data_Siswa", "Kolom": "Nama", "Baris berubah": 1})
+    st.dataframe(pd.DataFrame(tabel), use_container_width=True, hide_index=True)
+    if lain:
+        st.caption("Kolom bernama lain yang TIDAK diubah: " + ", ".join(lain[:12]))
+    yakin = st.checkbox(f"Saya yakin mengganti «{nama_lama}» menjadi «{nama_baru}».", key=f"gn_yakin_{ver}")
+    if st.button("💾 Ganti nama sekarang", type="primary", disabled=not (yakin and lanjut_kembar), key=f"gn_simpan_{ver}"):
+        try:
+            with st.spinner("Menyimpan ke semua sheet..."):
+                ringkas = terapkan_ganti_nama_siswa(rencana, id_pilih, nama_lama, nama_baru)
+            st.session_state.pop("gn_rencana", None)
+            st.session_state["gn_pesan"] = ("ok", f"Nama diganti menjadi {nama_baru}. " + "; ".join(ringkas))
+            st.session_state["gn_ver"] = ver + 1
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Terputus di tengah: {exc}. Tekan Periksa dulu lalu simpan lagi; aman diulang.")
+
+
 def tampilkan_pembersih_bank(tampil):
     """Nonaktifkan soal yang kacau (bisa dipulihkan), atau hapus permanen yang sudah nonaktif."""
-    with st.expander("🧹 Bersihkan soal yang kacau", expanded=False):
-        mode = st.radio("Aksi:", ["Nonaktifkan soal", "Pulihkan / hapus soal nonaktif"], key="bersih_mode", horizontal=True)
-        if mode == "Nonaktifkan soal":
+    with st.expander("🧹 Kelola paket & bersihkan soal", expanded=False):
+        mode = st.radio("Aksi:", ["Kelola soal per paket", "Pulihkan / hapus soal nonaktif"], key="bersih_mode_v29", horizontal=True)
+        if mode.startswith("Kelola"):
+            tampilkan_kelola_paket()
+            return
+        if mode == "Nonaktifkan soal":  # jalur lama, tidak lagi tercapai
             st.caption("Soal nonaktif hilang dari bank dan bisa dipulihkan. Tugas yang sudah dikirim memakai salinan soal sendiri.")
             cakupan = st.radio("Cakupan:", ["Per paket", "Per soal", "Semua soal aktif"], horizontal=True, key="bersih_cakupan")
             try:
@@ -8662,7 +9113,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "30-11-2026 · Lengkapi pembahasan v28"
+VERSI_KODE = "01-12-2026 · Kelola paket & ganti nama v29"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -11695,6 +12146,8 @@ elif peran == "👑 Pengelola / Owner (Mbak Fatimah)":
                         st.dataframe(pd.DataFrame(ringkas[::-1]), use_container_width=True, hide_index=True)
             except Exception as exc:
                 st.error(f"Form pendaftaran siswa belum dapat dibuka: {exc}")
+            with st.expander("✏️ Ganti nama siswa", expanded=False):
+                tampilkan_ganti_nama_siswa()
 
         if _menu_owner_pilih == _MENU_OWNER[1]:
             data_siswa_all = baca_records_aman(get_worksheet("Data_Siswa"))
