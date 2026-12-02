@@ -1041,6 +1041,8 @@ def atur_bobot_soal(soal_list, kunci):
 # Format: img::URL|pdf::URL|doc::URL|link::URL. URL lama tetap didukung.
 # =========================================================
 def drive_id(url):
+    if str(url or "").startswith("data:"):
+        return None
     match = re.search(r"/d/([\w-]+)|[?&]id=([\w-]+)", str(url or ""))
     return (match.group(1) or match.group(2)) if match else None
 
@@ -1201,7 +1203,8 @@ html,body{margin:0;padding:0;background:#1e293b;font-family:Arial,sans-serif;hei
 })();
 </script></body></html>'''.replace('__IMGS__', imgs)
     components.html(html, height=tinggi, scrolling=False)
-    st.link_button("🔍 Buka gambar penuh (zoom bebas)", daftar[0], use_container_width=True)
+    if not daftar[0].startswith("data:"):
+        st.link_button("🔍 Buka gambar penuh (zoom bebas)", daftar[0], use_container_width=True)
 
 
 def gambar_dengan_zoom(url, kunci, caption=None):
@@ -7673,13 +7676,10 @@ def simpan_kunci_lampiran_tugas(ws, id_tugas, lampiran, tampil, mode_bawaan=None
                 meta = {"mode": mode_bawaan or (TASK_MODE_ONLINE if daftar else TASK_MODE_UPLOAD)}
             if lampiran:
                 meta["kunci_lampiran"] = lampiran
+                meta["tampil_berkas"] = bool(tampil)
             else:
                 meta.pop("kunci_lampiran", None)
-            if tampil and lampiran:
-                if meta.get("tampil_kunci") not in ("kunci", "kp", True):
-                    meta["tampil_kunci"] = "kunci"
-            elif not tampil:
-                meta.pop("tampil_kunci", None)
+                meta.pop("tampil_berkas", None)
             teks = json.dumps([{TASK_META_KEY: meta}] + daftar, ensure_ascii=False)
             if len(teks) > BATAS_SEL_SHEETS + 4000:
                 raise ValueError("Data tugas terlalu besar untuk diperbarui.")
@@ -7687,20 +7687,186 @@ def simpan_kunci_lampiran_tugas(ws, id_tugas, lampiran, tampil, mode_bawaan=None
     return False
 
 
+def baca_tampil_berkas(t):
+    """Apakah berkas kunci & pembahasan boleh dilihat siswa. Terpisah dari kunci sistem.
+    Data lama (belum punya penanda) mengikuti aturan lama: tingkat kunci/kp."""
+    try:
+        data = json.loads(str((t or {}).get("Soal_JSON", "") or "[]"))
+        meta = data[0].get(TASK_META_KEY, {})
+        if "tampil_berkas" in meta:
+            return meta["tampil_berkas"] is True
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        pass
+    return baca_tingkat_tampil(t) in ("kunci", "kp")
+
+
+BATAS_HALAMAN_PDF = 20
+KUNCI_PAKET_HEADERS = ["Sidik_Soal", "Lampiran_JSON", "Pemilik_Tutor", "Diperbarui_Pada"]
+
+
+@st.cache_data(ttl=3600, max_entries=8, show_spinner=False)
+def _halaman_pdf(url):
+    """Ubah PDF di Drive menjadi gambar per halaman. Kegagalan tidak disimpan di cache."""
+    import io
+    import pypdfium2 as pdfium
+    fid = drive_id(url)
+    alamat = f"https://drive.google.com/uc?export=download&id={fid}" if fid else url
+    resp = requests.get(alamat, timeout=25)
+    resp.raise_for_status()
+    pdf = pdfium.PdfDocument(resp.content)
+    hasil = []
+    for i in range(min(len(pdf), BATAS_HALAMAN_PDF)):
+        halaman = pdf[i]
+        skala = 1200 / max(halaman.get_width(), 1)
+        buf = io.BytesIO()
+        halaman.render(scale=skala).to_pil().convert("RGB").save(buf, "JPEG", quality=75)
+        hasil.append("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
+    return hasil, len(pdf)
+
+
+def tampilkan_flipbook_kunci(daftar, kunci):
+    """Semua gambar dan halaman PDF digabung dalam satu penampil geser per halaman + zoom."""
+    if not st.checkbox("📖 Buka kunci & pembahasan", key=f"fb_buka_{kunci}"):
+        return
+    halaman, gagal = [], []
+    with st.spinner("Menyiapkan halaman..."):
+        for lamp in daftar:
+            url = str(lamp.get("url", ""))
+            if jenis_dari_mime(lamp.get("mime", ""), lamp.get("nama", "")) == "pdf":
+                try:
+                    gambar, total = _halaman_pdf(url)
+                    halaman += gambar
+                    if total > len(gambar):
+                        st.caption(f"PDF {total} halaman; flipbook menampilkan {len(gambar)} halaman pertama.")
+                        st.link_button("📄 Buka PDF lengkap", url, use_container_width=True)
+                except Exception:
+                    gagal.append(lamp)
+            else:
+                halaman.append(url)
+    if halaman:
+        penampil_gambar_zoom(halaman, tinggi=600, kunci=kunci)
+    for lamp in gagal:
+        st.caption(f"{lamp.get('nama') or 'PDF'} ditampilkan dengan penampil Drive.")
+        tampilkan_lampiran(lamp.get("url", ""), tinggi=520)
+
+
+def _sidik_soal(t):
+    """Penanda paket: gabungan berkas soal. Kosong bila tugas tidak punya lampiran soal."""
+    bahan = sorted(drive_id(u) or u for _, u in parse_lampiran((t or {}).get("File_Offline", "")))
+    return hashlib.sha256("|".join(bahan).encode("utf-8")).hexdigest()[:24] if bahan else ""
+
+
+def ambil_kunci_paket(t, tutor_id):
+    sidik = _sidik_soal(t)
+    if not sidik:
+        return []
+    ws = _sheet_v2("DB_Kunci_Paket", KUNCI_PAKET_HEADERS)
+    cocok = [r for r in baca_records_aman(ws)
+             if str(r.get("Sidik_Soal", "")).strip() == sidik
+             and str(r.get("Pemilik_Tutor", "")).strip() == str(tutor_id).strip()]
+    if not cocok:
+        return []
+    return [x for x in _json_aman(cocok[-1].get("Lampiran_JSON", ""), []) if isinstance(x, dict) and x.get("url")]
+
+
+def simpan_kunci_paket(t, tutor_id, lampiran):
+    """Catat berkas untuk paket soal ini; baris terbaru yang dipakai."""
+    sidik = _sidik_soal(t)
+    if not sidik or not lampiran:
+        return
+    ws = _sheet_v2("DB_Kunci_Paket", KUNCI_PAKET_HEADERS)
+    tulis_baris_di_bawah(ws, [sidik, json.dumps(lampiran, ensure_ascii=False), str(tutor_id).strip(),
+                              waktu_lokal().strftime("%Y-%m-%d %H:%M:%S")], "RAW")
+    _baca_values_cache.clear()
+
+
+def panel_kunci_berkas(t, tutor_id, kunci):
+    """Panel tutor: unggah, lihat (flipbook), dan atur siapa yang boleh melihat kunci & pembahasan."""
+    id_tugas = str((t or {}).get("ID_Tugas", "")).strip()
+    if not id_tugas or not tugas_milik_tutor(t, tutor_id) or adalah_materi(t):
+        return
+    k = f"{kunci}_{id_tugas}"
+    pesan = st.session_state.pop(f"kb_pesan_{k}", None)
+    if pesan:
+        st.success(pesan)
+    ada = baca_kunci_lampiran(t)
+    dari_paket = []
+    if ada:
+        st.caption(f"{len(ada)} berkas terpasang · siswa ini: "
+                   + ("**boleh melihat** setelah mengumpulkan." if baca_tampil_berkas(t) else "**tidak ditampilkan**."))
+        tampilkan_flipbook_kunci(ada, f"tutor_{k}")
+    else:
+        try:
+            dari_paket = ambil_kunci_paket(t, tutor_id)
+        except Exception:
+            st.caption("Berkas tersimpan untuk paket ini belum bisa diperiksa.")
+        if dari_paket:
+            st.info("Paket soal ini sudah punya kunci & pembahasan. Tidak perlu unggah ulang; "
+                    "pilih penerima lalu tekan Simpan.")
+            tampilkan_flipbook_kunci(dari_paket, f"paket_{k}")
+    versi = st.session_state.get(f"kb_ver_{k}", 0)
+    berkas = st.file_uploader(
+        "Unggah kunci & pembahasan (PDF/JPG)" + (" untuk mengganti:" if ada or dari_paket else ":"),
+        type=["pdf", "jpg", "jpeg", "png", "webp"], accept_multiple_files=True, key=f"kb_file_{k}_{versi}")
+    judul = str(t.get("Judul_Tugas", "")).strip()
+    mapel = str(t.get("Mapel", "")).strip()
+    tanggal = str(t.get("Tanggal", ""))[:10]
+    serupa = {str(x.get("ID_Tugas", "")).strip(): x for x in get_student_tasks()
+              if tugas_milik_tutor(x, tutor_id)
+              and "batal" not in str(x.get("Status_Tugas", "")).lower()
+              and str(x.get("Judul_Tugas", "")).strip() == judul
+              and str(x.get("Mapel", "")).strip() == mapel
+              and str(x.get("Tanggal", ""))[:10] == tanggal}
+    serupa[id_tugas] = t
+    penerima = st.multiselect("Terapkan untuk siswa:", list(serupa), default=[id_tugas],
+                              format_func=lambda i: str(serupa[i].get("Nama_Siswa", i)), key=f"kb_siswa_{k}")
+    tampil = st.radio("Tampilkan ke anak?", ["Jangan tampilkan", "Tampilkan setelah mengumpulkan"],
+                      index=1 if ada and baca_tampil_berkas(t) else 0, key=f"kb_tampil_{k}")
+    sumber = berkas or ada or dari_paket
+    if st.button("💾 Simpan", key=f"kb_simpan_{k}", disabled=not (sumber and penerima)):
+        try:
+            with st.spinner("Menyimpan..."):
+                if berkas:
+                    lampiran = [{"url": upload_lampiran_ke_drive(f.getvalue(), f.name, f.type or "application/octet-stream"),
+                                 "nama": f.name, "mime": f.type or ""} for f in berkas]
+                else:
+                    lampiran = ada or dari_paket
+                ws = get_worksheet("Tugas_Sesi_Siswa_v2")
+                gagal = [str(serupa[i].get("Nama_Siswa", i)) for i in penerima
+                         if not simpan_kunci_lampiran_tugas(ws, i, lampiran, tampil.startswith("Tampilkan"),
+                                                            mode_tugas(serupa[i]))]
+                catatan = ""
+                if berkas:
+                    try:
+                        simpan_kunci_paket(t, tutor_id, lampiran)
+                    except Exception:
+                        catatan = " Berkas belum tercatat untuk paket, jadi pemakaian ulang perlu unggah lagi."
+            if gagal:
+                st.error("Gagal untuk: " + ", ".join(gagal))
+            else:
+                st.session_state[f"kb_pesan_{k}"] = f"✅ Tersimpan untuk {len(penerima)} siswa.{catatan}"
+                st.session_state[f"kb_ver_{k}"] = versi + 1
+                st.rerun()
+        except Exception as exc:
+            st.error(f"Gagal menyimpan: {exc}")
+    if ada and st.button("🗑️ Hapus dari tugas siswa ini", key=f"kb_hapus_{k}"):
+        try:
+            if simpan_kunci_lampiran_tugas(get_worksheet("Tugas_Sesi_Siswa_v2"), id_tugas, [], False, mode_tugas(t)):
+                st.session_state[f"kb_pesan_{k}"] = "Berkas dihapus dari tugas ini."
+                st.rerun()
+            else:
+                st.error("Tugas tidak ditemukan.")
+        except Exception as exc:
+            st.error(f"Gagal menghapus: {exc}")
+
+
 def tampilkan_kunci_lampiran_siswa(t):
-    """Untuk siswa: kunci jawaban gambar/PDF dari tutor, hanya bila tutor mengizinkan (tingkat kunci/kp)."""
-    if baca_tingkat_tampil(t) not in ("kunci", "kp"):
-        return
+    """Untuk siswa: dipanggil hanya setelah mengumpulkan/dinilai, dan hanya bila tutor mengizinkan."""
     daftar = baca_kunci_lampiran(t)
-    if not daftar:
+    if not daftar or not baca_tampil_berkas(t):
         return
-    st.markdown("🔑 **Kunci jawaban dari Tutor:**")
-    for n, lamp in enumerate(daftar):
-        url = str(lamp.get("url", ""))
-        if str(lamp.get("mime", "")).startswith("image/") or jenis_dari_mime(lamp.get("mime", ""), lamp.get("nama", "")) == "img":
-            gambar_dengan_zoom(url, f"kunci_{str(t.get('ID_Tugas', ''))}_{n}", caption=lamp.get("nama"))
-        else:
-            st.link_button(f"📄 Buka kunci: {lamp.get('nama') or n + 1}", url, use_container_width=True)
+    st.markdown("🔑 **Kunci & pembahasan dari Tutor:**")
+    tampilkan_flipbook_kunci(daftar, f"siswa_{str(t.get('ID_Tugas', ''))}")
 
 
 def tampilkan_kelola_tugas_siswa(nama_pantau, tutor_id):
@@ -7821,51 +7987,8 @@ def tampilkan_kelola_tugas_siswa(nama_pantau, tutor_id):
                     st.info("Siswa belum mengirim hasil. Bila kertas jawabannya dibawa ke Anda, unggah fotonya lewat "
                             "'Tugas offline yang belum ada hasilnya: input oleh Tutor', lalu beri nilai.")
                     st.button("🗒️ Buka input hasil oleh Tutor", key=f"nk_input_{_id_nk}", on_click=_buka_input_tutor)
-                st.markdown("**2) Kunci jawaban berupa gambar/PDF**")
-                _ada_kunci = baca_kunci_lampiran(_t_nk)
-                if _ada_kunci:
-                    st.caption(f"Sudah ada {len(_ada_kunci)} lampiran kunci. Mengunggah lagi akan menggantikannya.")
-                _file_kunci = st.file_uploader("Foto atau PDF kunci jawaban:", type=["jpg", "jpeg", "png", "webp", "pdf"],
-                                               accept_multiple_files=True, key=f"nk_file_{_id_nk}")
-                _tampil_nk = st.radio("Siswa boleh melihat kunci ini?", ["Ya, setelah nilai terbit", "Tidak, simpan saja"],
-                                      key=f"nk_tampil_{_id_nk}", horizontal=True)
-                _semua_nk = st.checkbox("Terapkan ke semua siswa yang menerima tugas yang sama",
-                                        key=f"nk_semua_{_id_nk}")
-                c_nk1, c_nk2 = st.columns(2)
-                if c_nk1.button("💾 Simpan kunci", key=f"nk_simpan_{_id_nk}", disabled=not _file_kunci):
-                    try:
-                        with st.spinner("Mengunggah kunci..."):
-                            _lamp = []
-                            for _f in _file_kunci:
-                                _url = upload_lampiran_ke_drive(_f.getvalue(), _f.name, _f.type or "application/octet-stream")
-                                _lamp.append({"url": _url, "nama": _f.name, "mime": _f.type or ""})
-                            _targets = [_t_nk]
-                            if _semua_nk:
-                                _targets = [x for x in get_student_tasks()
-                                            if tugas_milik_tutor(x, tutor_id)
-                                            and "batal" not in str(x.get("Status_Tugas", "")).lower()
-                                            and str(x.get("Judul_Tugas", "")).strip() == str(_t_nk.get("Judul_Tugas", "")).strip()
-                                            and str(x.get("Mapel", "")).strip() == str(_t_nk.get("Mapel", "")).strip()
-                                            and str(x.get("Tanggal", ""))[:10] == str(_t_nk.get("Tanggal", ""))[:10]] or [_t_nk]
-                            _ok_n = 0
-                            for _x in _targets:
-                                if simpan_kunci_lampiran_tugas(get_worksheet("Tugas_Sesi_Siswa_v2"), _x.get("ID_Tugas"), _lamp,
-                                                               _tampil_nk.startswith("Ya"), mode_tugas(_x)):
-                                    _ok_n += 1
-                        st.session_state["_pesan_kunci_lamp"] = f"✅ Kunci tersimpan untuk {_ok_n} tugas siswa."
-                        st.rerun()
-                    except Exception as _e:
-                        st.error(f"Gagal menyimpan kunci: {_e}")
-                if _ada_kunci and c_nk2.button("🗑️ Hapus kunci gambar", key=f"nk_hapus_{_id_nk}"):
-                    try:
-                        simpan_kunci_lampiran_tugas(get_worksheet("Tugas_Sesi_Siswa_v2"), _id_nk, [], False, mode_tugas(_t_nk))
-                        st.session_state["_pesan_kunci_lamp"] = "Kunci gambar dihapus."
-                        st.rerun()
-                    except Exception as _e:
-                        st.error(f"Gagal menghapus: {_e}")
-                _pesan_kl = st.session_state.pop("_pesan_kunci_lamp", None)
-                if _pesan_kl:
-                    st.success(_pesan_kl)
+                st.markdown("**2) Kunci & pembahasan (PDF/JPG)**")
+                panel_kunci_berkas(_t_nk, tutor_id, "kelola")
         _tugas_kunci = [t for t in semua_tugas if "batal" not in str(t.get("Status_Tugas", "")).lower()
                         and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[0]
                         and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[1] == TASK_MODE_ONLINE]
@@ -8920,6 +9043,10 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                 if st.session_state.get(f"_galat_auto_{task_id}"):
                     st.caption("Nilai otomatis belum terbit; tutor akan memeriksa jawabanmu. "
                                f"(Info teknis: {str(st.session_state[f'_galat_auto_{task_id}'])[:120]})")
+                try:
+                    tampilkan_kunci_lampiran_siswa(t)
+                except Exception:
+                    st.caption("Kunci dari Tutor belum bisa dimuat.")
                 tampilkan_bahan_tutor_siswa(task_id, siswa_id)
 
             # Untuk tugas yang sumber soalnya berupa PDF/link/lampiran, aplikasi hanya
@@ -9285,7 +9412,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "02-12-2026 · Paket terpadu, kunci per siswa, log unggah v30"
+VERSI_KODE = "02-12-2026 · Flipbook kunci & pembahasan v31"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -11433,6 +11560,10 @@ elif peran == "🔒 Pengajar / Tutor":
                         tampilkan_soal_tugas_untuk_tutor(
                             info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {}), expanded=True
                         )
+                        with st.expander("📖 Kunci & pembahasan (PDF/JPG)", expanded=False):
+                            panel_kunci_berkas(
+                                info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {}),
+                                st.session_state.get("tutor_id", ""), "periksa")
                         lampiran_item = baca_lampiran_jawaban(
                                 item.get("ID_Tugas", ""), item.get("ID_Siswa", "")
                             )
@@ -11640,6 +11771,12 @@ elif peran == "🔒 Pengajar / Tutor":
                                     st.rerun()
                                 else:
                                     st.success(st.session_state.pop("_pesan_auto_tampil"))
+                        with st.expander("📖 Kunci & pembahasan (PDF/JPG)", expanded=False):
+                            _pilih_b = st.selectbox(
+                                "Pilih tugas anak:", list(_peta_k), key="berkas_auto_pilih",
+                                format_func=lambda k: f"{_nama_k(k)[0]} · {_nama_k(k)[1]}")
+                            panel_kunci_berkas(
+                                info_tgs.get(str(_peta_k[_pilih_b].get("ID_Penugasan", "")).strip(), {}), _tid_k, "auto")
                         with st.expander("✏️ Koreksi nilai / lihat rincian jawaban", expanded=False):
                             _pilih_k = st.selectbox(
                                 "Pilih nilai:", list(_peta_k), key="koreksi_pilih",
