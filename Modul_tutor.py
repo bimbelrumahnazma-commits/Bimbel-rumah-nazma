@@ -418,45 +418,101 @@ def kompres_gambar_untuk_unggah(data, nama, mime):
     return baru, os.path.splitext(str(nama))[0] + ".jpg", "image/jpeg"
 
 
+class _UnggahSementara(Exception):
+    """Gagal yang layak dicoba ulang (jaringan, timeout, respons non-JSON, kuota sementara)."""
+
+
+def _unggah_sekali(file_bytes, file_name, mime_type):
+    cfg = st.secrets["drive_upload"]
+    endpoint = str(cfg["web_app_url"]).strip()
+    token = str(cfg["token"]).strip()
+    if not endpoint or not token:
+        raise ValueError("URL Apps Script atau token upload belum diatur di Streamlit Secrets.")
+    payload = {
+        "token": token,
+        "fileName": file_name,
+        "mimeType": mime_type or "application/octet-stream",
+        "fileData": base64.b64encode(file_bytes).decode("ascii"),
+    }
+    folder_id = str(cfg.get("folder_id", "")).strip()
+    if folder_id:
+        payload["folderId"] = folder_id
+    try:
+        response = requests.post(endpoint, json=payload, timeout=120, allow_redirects=False)
+        if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("Location"):
+            response = requests.get(response.headers["Location"], timeout=120)
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        raise _UnggahSementara(f"koneksi ke Google terputus atau terlalu lambat ({type(exc).__name__})")
+    if response.status_code in (408, 429) or response.status_code >= 500:
+        raise _UnggahSementara(f"Google sedang sibuk (kode {response.status_code})")
+    response.raise_for_status()
+    try:
+        result = response.json()
+    except ValueError:
+        cuplikan = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", response.text or ""))[:160].strip()
+        raise _UnggahSementara(f"Google membalas bukan JSON (kemungkinan kuota Apps Script/URL deployment): {cuplikan}")
+    if not result.get("success") or not result.get("url"):
+        galat = str(result.get("error", "Google Drive tidak mengembalikan link file."))
+        if re.search(r"quota|too many|rate|limit|timed? ?out|busy|try again", galat, re.I):
+            raise _UnggahSementara(galat)
+        raise RuntimeError(galat)
+    return str(result["url"])
+
+
+def catat_log_unggah(nama_file, ukuran, pesan, percobaan):
+    """Catat unggahan gagal ke stderr (log Streamlit) dan sheet Log_Error_Unggah. Tidak pernah melempar galat."""
+    try:
+        import sys
+        print(f"[UNGGAH GAGAL] file={nama_file} ukuran={ukuran} percobaan={percobaan} pesan={pesan}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    try:
+        who = ""
+        for kunci in ("siswa_id", "tutor_nama", "tutor_user_id", "siswa_user_id"):
+            v = st.session_state.get(kunci)
+            if v:
+                who = f"{kunci}={v}"
+                break
+        ws = get_or_create_worksheet("Log_Error_Unggah", ["Waktu", "Pengguna", "Nama_File", "Ukuran_KB", "Percobaan", "Pesan"], rows="2000", cols="6")
+        ws.append_row([
+            waktu_lokal().strftime("%Y-%m-%d %H:%M:%S"), who, str(nama_file), int(ukuran / 1024),
+            int(percobaan), str(pesan)[:300],
+        ], value_input_option="RAW")
+    except Exception:
+        pass
+
+
 def upload_lampiran_ke_drive(file_bytes, file_name, mime_type):
-    """Unggah lampiran ke Google Drive melalui Apps Script milik akun Bimbel."""
+    """Unggah lampiran ke Google Drive melalui Apps Script. Gagal sementara dicoba ulang otomatis (maks 3 kali)."""
+    ukuran = len(file_bytes or b"")
+    percobaan, pesan = 0, ""
     try:
         file_bytes, file_name, mime_type = kompres_gambar_untuk_unggah(file_bytes, file_name, mime_type)
-        if len(file_bytes) > BATAS_UNGGAH_BYTES:
+        ukuran = len(file_bytes)
+        if ukuran > BATAS_UNGGAH_BYTES:
             raise ValueError(
                 "ukuran lebih dari 10 MB. Foto dikecilkan otomatis; untuk video atau audio, "
                 "kompres dulu lalu unggah ulang."
             )
-        cfg = st.secrets["drive_upload"]
-        endpoint = str(cfg["web_app_url"]).strip()
-        token = str(cfg["token"]).strip()
-        if not endpoint or not token:
-            raise ValueError("URL Apps Script atau token upload belum diatur di Streamlit Secrets.")
-
-        payload = {
-            "token": token,
-            "fileName": file_name,
-            "mimeType": mime_type or "application/octet-stream",
-            "fileData": base64.b64encode(file_bytes).decode("ascii"),
-        }
-        folder_id = str(cfg.get("folder_id", "")).strip()
-        if folder_id:
-            payload["folderId"] = folder_id
-
-        response = requests.post(endpoint, json=payload, timeout=120, allow_redirects=False)
-
-        if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("Location"):
-            response = requests.get(response.headers["Location"], timeout=120)
-        response.raise_for_status()
-        try:
-            result = response.json()
-        except ValueError:
-            raise RuntimeError("Respons Apps Script bukan JSON. Periksa URL deployment Web App.")
-
-        if not result.get("success") or not result.get("url"):
-            raise RuntimeError(result.get("error", "Google Drive tidak mengembalikan link file."))
-        return str(result["url"])
+        jeda = (0, 2, 5)
+        for percobaan in range(1, 4):
+            if jeda[percobaan - 1]:
+                time.sleep(jeda[percobaan - 1])
+            try:
+                return _unggah_sekali(file_bytes, file_name, mime_type)
+            except _UnggahSementara as exc:
+                pesan = str(exc)
+                if percobaan == 3:
+                    catat_log_unggah(file_name, ukuran, pesan, percobaan)
+                    raise RuntimeError(
+                        f"{pesan}. Sudah dicoba {percobaan} kali. Coba lagi beberapa menit lagi atau pakai sinyal yang lebih kuat."
+                    )
+    except RuntimeError as e:
+        if percobaan < 3:
+            catat_log_unggah(file_name, ukuran, str(e), max(percobaan, 1))
+        raise RuntimeError(f"Gagal mengunggah lampiran '{file_name}': {e}")
     except Exception as e:
+        catat_log_unggah(file_name, ukuran, f"{type(e).__name__}: {e}", max(percobaan, 1))
         raise RuntimeError(f"Gagal mengunggah lampiran '{file_name}': {e}")
 
 
@@ -4806,6 +4862,65 @@ def tampilkan_koleksi_soal(tutor):
     tampilkan_kelola_bank_berkas(tutor, kategori="pdf" if pdf else "gambar")
 
 
+_SINGKAT_BENTUK = {
+    "Pilihan ganda": "PG", "Pilihan ganda kompleks": "PGK", "Benar-Salah": "B/S",
+    "PGK Kategori": "PGK Kat", "PGK MCMA": "MCMA", "Essay": "Essay", "Menjodohkan": "Jodoh",
+}
+
+
+def ringkas_template(template):
+    """Ringkasan singkat isi template, mis. '35 PG + 5 Essay · bobot 40 · kunci 35/40'."""
+    if not isinstance(template, list) or not template:
+        return ""
+    hitung, total, berkunci = {}, 0.0, 0
+    for q in template:
+        if not isinstance(q, dict):
+            continue
+        nama = _SINGKAT_BENTUK.get(str(q.get("Bentuk_Soal", "")), str(q.get("Bentuk_Soal", "") or "?"))
+        hitung[nama] = hitung.get(nama, 0) + 1
+        try:
+            total += float(q.get("Bobot", 1) or 1)
+        except (ValueError, TypeError):
+            total += 1
+        kunci = q.get("Kunci")
+        if kunci not in (None, "", [], {}) or str(q.get("Bentuk_Soal", "")) == "Essay":
+            berkunci += 1
+    bagian = " + ".join(f"{n} {k}" for k, n in hitung.items())
+    total_teks = f"{total:g}"
+    return f"{bagian} · bobot {total_teks} · kunci {berkunci}/{len(template)}"
+
+
+def perbarui_template_berkas(berkas, konfigurasi, tutor):
+    """Simpan konfigurasi lengkap ke paket. Milik sendiri diperbarui; milik tutor lain disalin jadi paket baru."""
+    konfigurasi = list(konfigurasi or [])
+    if not konfigurasi:
+        raise ValueError("Konfigurasi masih kosong.")
+    teks = json.dumps(konfigurasi, ensure_ascii=False)
+    if len(teks) > BATAS_KONFIGURASI_BANK:
+        raise ValueError("Konfigurasi terlalu besar untuk disimpan di satu sel Google Sheets. Kurangi isi rubrik atau pecah paket.")
+    ws = _sheet_v2("DB_Bank_Berkas_Soal", BANK_BERKAS_HEADERS)
+    now = waktu_lokal().strftime("%Y-%m-%d %H:%M:%S")
+    nama = str(tutor or "").strip()
+    baris = berkas.get("_baris")
+    if str(berkas.get("Pemilik_Tutor", "")).strip() == nama and baris:
+        ws.update(f"H{baris}:I{baris}", [[teks, len(konfigurasi)]], value_input_option="RAW")
+        ws.update(f"O{baris}", [[now]], value_input_option="RAW")
+        aksi = "diperbarui"
+    else:
+        data = [
+            "BRK-" + uuid.uuid4().hex[:10].upper(), str(berkas.get("Judul", "")) + " (salinan)",
+            str(berkas.get("Mapel", "")), str(berkas.get("Kelas_Jenjang", "")), str(berkas.get("Bab_Atau_Topik", "")),
+            str(berkas.get("Jenis_File", "")), str(berkas.get("Lampiran_JSON", "")), teks, len(konfigurasi),
+            nama, "Tidak", "Aktif",
+            hashlib.sha256((str(berkas.get("Lampiran_JSON", "")) + nama).encode("utf-8")).hexdigest()[:24], now, now,
+        ]
+        tulis_baris_di_bawah(ws, data, "RAW")
+        aksi = "disalin"
+    _baca_values_cache.clear()
+    st.session_state.pop("_nazma_bank_berkas_cache", None)
+    return aksi
+
+
 def pilih_berkas_dari_bank(k, tutor):
     """UI memilih berkas dari bank. Mengembalikan lampiran siap pakai dan template jawabannya."""
     kosong = {"files": [], "template": [], "id": "", "berkas": None}
@@ -4851,12 +4966,13 @@ def pilih_berkas_dari_bank(k, tutor):
         if id_berkas == placeholder:
             return placeholder
         b = peta[id_berkas]
-        teks = f"{b.get('Judul', '')} · {b.get('Mapel', '')} · {b.get('Kelas_Jenjang', '')}"
-        try:
-            n_soal = int(b.get("Jumlah_Soal", 0) or 0)
-        except (ValueError, TypeError):
-            n_soal = 0
-        return teks + (f" · template {n_soal} soal" if n_soal else " · tanpa template")
+        ring = ringkas_template(_json_aman(b.get("Konfigurasi_JSON", ""), []))
+        tgl = str(b.get("Diperbarui_Pada", "") or b.get("Dibuat_Pada", ""))[:10]
+        bagian = [
+            str(b.get("Mapel", "")), str(b.get("Kelas_Jenjang", "")), str(b.get("Judul", "")),
+            str(b.get("Jenis_File", "") or ""), ring.split(" · ")[0] if ring else "tanpa template", tgl,
+        ]
+        return " · ".join(x for x in bagian if x)
 
     daftar_pilihan = [placeholder] + list(peta.keys())
     pilihan = st.selectbox(
@@ -4881,25 +4997,43 @@ def pilih_berkas_dari_bank(k, tutor):
         return kosong
     template = _json_aman(berkas.get("Konfigurasi_JSON", ""), [])
     if template:
-        st.success(f"Template lembar jawaban tersedia ({len(template)} soal). Tidak perlu konfigurasi ulang.")
+        st.success(f"Paket lengkap: {ringkas_template(template)}. Tidak perlu konfigurasi ulang.")
     else:
         st.info("Berkas ini belum punya template jawaban. Konfigurasi bisa dibuat sekali di bawah.")
     return {"files": files, "template": template, "id": pilihan, "berkas": berkas}
 
 
 def form_simpan_ke_bank(k, judul_tugas, mapel_tugas):
-    """Pilihan menyimpan berkas yang baru diunggah ke bank. None bila tidak dicentang."""
-    with st.expander("📚 Simpan ke Bank Berkas Soal (opsional)", expanded=False):
-        simpan = st.checkbox("Simpan berkas ini agar bisa dipakai ulang untuk siswa lain", key=f"bb_simpan_{k}")
+    """Simpan berkas + lembar jawaban lengkap sebagai Paket Soal. None bila tidak dicentang."""
+    with st.expander("📚 Simpan sebagai Paket Soal (disarankan)", expanded=True):
+        simpan = st.checkbox(
+            "Simpan sebagai paket agar bisa dipakai ulang untuk siswa lain",
+            value=True, key=f"bb_simpan_{k}"
+        )
         if not simpan:
+            st.warning("Tidak disimpan: untuk siswa berikutnya soal dan lembar jawaban harus diatur ulang.")
             return None
-        judul = st.text_input("Judul di bank:", value=str(judul_tugas or ""), key=f"bb_judul_{k}")
+        judul = st.text_input("Nama paket (jelas, agar tidak tertukar):", value=str(judul_tugas or ""), key=f"bb_judul_{k}")
         kelas = st.selectbox("Kelas / jenjang:", KELAS_BANK_OPTIONS, key=f"bb_kelas_simpan_{k}")
         topik = st.text_input("Bab / topik (opsional):", key=f"bb_topik_{k}")
         dibagikan = st.checkbox("Bagikan ke tutor lain", value=True, key=f"bb_bagikan_{k}")
+        try:
+            kembar = [
+                x for x in ambil_bank_berkas(st.session_state.get("tutor_nama", ""))
+                if str(x.get("Judul", "")).strip().casefold() == str(judul or "").strip().casefold()
+                and str(x.get("Kelas_Jenjang", "")).strip() == str(kelas)
+                and str(x.get("Mapel", "")).strip().casefold() == str(mapel_tugas or "").strip().casefold()
+            ]
+        except Exception:
+            kembar = []
+        if kembar and str(judul or "").strip():
+            st.warning(
+                f"Sudah ada {len(kembar)} paket bernama sama untuk mapel dan kelas ini. "
+                "Beri nama yang berbeda (misalnya tambahkan 'Paket 2') agar tidak tertukar."
+            )
         st.caption(
-            "Jika Anda memilih lembar jawaban online, konfigurasi jawaban ikut tersimpan sebagai template "
-            "yang melekat pada berkas. Tersimpan saat tombol 'Tambahkan ke daftar tugas' ditekan."
+            "Yang tersimpan: berkas soal + bentuk, bobot, kunci, dan rubrik lembar jawaban online. "
+            "Tersimpan saat tombol 'Tambahkan ke daftar tugas' ditekan."
         )
     return {"judul": judul, "mapel": mapel_tugas, "kelas": kelas, "topik": topik, "dibagikan": dibagikan}
 
@@ -7736,24 +7870,62 @@ def tampilkan_kelola_tugas_siswa(nama_pantau, tutor_id):
                         and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[0]
                         and buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))[1] == TASK_MODE_ONLINE]
         if _tugas_kunci:
-            with st.expander("🔑 Yang dilihat siswa setelah mengirim (online)", expanded=False):
-                _peta_k = {f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {str(t.get('Tanggal', ''))[:10]}": t for t in _tugas_kunci}
+            _pesan_tk = st.session_state.pop("_pesan_tampil_kunci", None)
+            with st.expander("🔑 Bagikan kunci / pembahasan ke siswa ini (online)", expanded=bool(_pesan_tk)):
+                if _pesan_tk:
+                    (st.success if _pesan_tk[0] == "ok" else st.error)(_pesan_tk[1])
+                _peta_k = {
+                    f"{t.get('Mapel')} | {t.get('Judul_Tugas')} | {str(t.get('Tanggal', ''))[:10]} | "
+                    f"{str(t.get('ID_Tugas', ''))[-5:]}": t
+                    for t in _tugas_kunci
+                }
                 _pilih_k = st.selectbox("Pilih tugas online:", list(_peta_k.keys()), key="kelola_kunci_pilih")
                 _t_k = _peta_k[_pilih_k]
                 _id_k = str(_t_k.get("ID_Tugas", ""))
                 _skrg = baca_tingkat_tampil(_t_k)
-                st.caption("Saat ini: " + TINGKAT_TAMPIL[_skrg])
-                _baru = st.radio("Siswa melihat:", list(TINGKAT_TAMPIL), index=list(TINGKAT_TAMPIL).index(_skrg),
-                                 format_func=lambda k: TINGKAT_TAMPIL[k], key=f"kelola_kunci_radio_{_id_k}")
-                if st.button("💾 Simpan pilihan", key=f"kelola_kunci_simpan_{_id_k}", disabled=(_baru == _skrg)):
+                st.markdown(f"**Saat ini siswa melihat:** {TINGKAT_TAMPIL[_skrg]}")
+                _semua_k = st.checkbox(
+                    "Terapkan juga ke semua siswa pada tugas yang sama (judul, mapel, tanggal sama)",
+                    value=False, key=f"kelola_kunci_semua_{_id_k}"
+                )
+
+                def _terapkan_tingkat(tingkat):
                     try:
-                        if set_tampil_kunci(get_worksheet("Tugas_Sesi_Siswa_v2"), _id_k, _baru):
-                            st.success("Tersimpan. Siswa langsung melihat perubahan ini.")
-                            st.rerun()
+                        _ws_k = get_worksheet("Tugas_Sesi_Siswa_v2")
+                        _target = [_t_k]
+                        if _semua_k:
+                            _target = [x for x in get_student_tasks()
+                                       if tugas_milik_tutor(x, tutor_id)
+                                       and "batal" not in str(x.get("Status_Tugas", "")).lower()
+                                       and str(x.get("Judul_Tugas", "")).strip() == str(_t_k.get("Judul_Tugas", "")).strip()
+                                       and str(x.get("Mapel", "")).strip() == str(_t_k.get("Mapel", "")).strip()
+                                       and str(x.get("Tanggal", ""))[:10] == str(_t_k.get("Tanggal", ""))[:10]] or [_t_k]
+                        _ok = sum(1 for x in _target if set_tampil_kunci(_ws_k, str(x.get("ID_Tugas", "")), tingkat))
+                        if _ok == len(_target):
+                            st.session_state["_pesan_tampil_kunci"] = (
+                                "ok", f"✅ Tersimpan untuk {_ok} siswa: {TINGKAT_TAMPIL[tingkat]}. Siswa langsung melihat perubahan ini."
+                            )
                         else:
-                            st.error("Tugas tidak ditemukan atau datanya tidak bisa diperbarui.")
+                            st.session_state["_pesan_tampil_kunci"] = (
+                                "err", f"Hanya {_ok} dari {len(_target)} tugas yang berhasil diperbarui. Coba lagi."
+                            )
                     except Exception as _e:
-                        st.error(f"Gagal menyimpan: {_e}")
+                        st.session_state["_pesan_tampil_kunci"] = ("err", f"Gagal menyimpan: {_e}")
+
+                _cb1, _cb2, _cb3 = st.columns(3)
+                if _cb1.button("🔑 Kunci", key=f"tk_kunci_{_id_k}", use_container_width=True,
+                               help="Benar/salah + kunci jawaban"):
+                    _terapkan_tingkat("kunci")
+                    st.rerun()
+                if _cb2.button("📖 Kunci + bahas", key=f"tk_kp_{_id_k}", use_container_width=True,
+                               help="Benar/salah + kunci + pembahasan"):
+                    _terapkan_tingkat("kp")
+                    st.rerun()
+                if _cb3.button("🙈 Sembunyikan", key=f"tk_bs_{_id_k}", use_container_width=True,
+                               help="Hanya benar/salah"):
+                    _terapkan_tingkat("bs")
+                    st.rerun()
+                st.caption("Tombol langsung menyimpan. Pesan hasil muncul di atas kotak ini.")
         if _tugas_kunci:
             with st.expander("🖨️ Cetak tugas online (PDF / Word)"):
                 tampilkan_cetak_tugas(_tugas_kunci)
@@ -9113,7 +9285,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "01-12-2026 · Kelola paket & ganti nama v29"
+VERSI_KODE = "02-12-2026 · Paket terpadu, kunci per siswa, log unggah v30"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -10493,6 +10665,24 @@ elif peran == "🔒 Pengajar / Tutor":
                                             st.rerun()
                                         except Exception as exc:
                                             st.error(f"Template gagal disimpan: {exc}")
+
+                            if sumber_tugas == SUMBER_BERKAS and hasil_berkas.get("berkas"):
+                                _b = hasil_berkas["berkas"]
+                                _bantu = "memperbarui" if str(_b.get("Pemilik_Tutor", "")).strip() == str(st.session_state.get("tutor_nama", "")).strip() else "menyalin"
+                                if st.button(
+                                    f"💾 Simpan konfigurasi ini ke paket '{_b.get('Judul', '')}' ({_bantu})",
+                                    key=f"simpan_cfg_paket_{k}", disabled=bool(masalah_konfigurasi)
+                                ):
+                                    try:
+                                        _aksi = perbarui_template_berkas(_b, soal_dipilih, st.session_state.get("tutor_nama", ""))
+                                        st.session_state["_nazma_bank_berkas_notice"] = (
+                                            f"📚 Paket {_aksi}: {ringkas_template(soal_dipilih)}"
+                                        )
+                                        st.rerun()
+                                    except Exception as exc:
+                                        st.error(f"Paket belum tersimpan: {exc}")
+                                if masalah_konfigurasi:
+                                    st.caption("Lengkapi dulu nomor yang bermasalah sebelum menyimpan ke paket.")
 
                             if masalah_konfigurasi:
                                 with st.expander(f"⚠️ Perlu dilengkapi ({len(masalah_konfigurasi)} masalah)", expanded=False):
