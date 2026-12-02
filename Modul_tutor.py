@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import secrets
 import os
+import threading
 import streamlit.components.v1 as components
 
 
@@ -482,6 +483,49 @@ def catat_log_unggah(nama_file, ukuran, pesan, percobaan):
         pass
 
 
+MAKS_UNGGAH_BERSAMAAN = 3
+TUNGGU_ANTREAN_DETIK = 45
+
+
+@st.cache_resource
+def _antrean_unggah():
+    """Satu antrean untuk semua pengguna pada server aplikasi ini."""
+    return threading.BoundedSemaphore(MAKS_UNGGAH_BERSAMAAN)
+
+
+def _unggah_bergiliran(file_bytes, file_name, mime_type):
+    """Tunggu giliran. Bila terlalu lama, tetap diunggah agar kiriman tidak batal karena antrean."""
+    antrean = _antrean_unggah()
+    dapat = antrean.acquire(blocking=False)
+    if not dapat:
+        info = st.empty()
+        info.info("⏳ Menunggu giliran unggah. Jangan tutup halaman.")
+        dapat = antrean.acquire(timeout=TUNGGU_ANTREAN_DETIK)
+        info.empty()
+    try:
+        return _unggah_sekali(file_bytes, file_name, mime_type)
+    finally:
+        if dapat:
+            antrean.release()
+
+
+def tampilkan_status_foto(files, task_id, student_id):
+    """Tunjukkan berkas yang benar-benar sudah sampai di portal, dan catat sekali di log server."""
+    if not files:
+        st.caption("Belum ada berkas yang diterima portal. Bila sudah memilih foto tetapi tulisan ini "
+                   "tetap ada, pilih ulang dari Galeri.")
+        return
+    tercatat = st.session_state.setdefault("_foto_tercatat", set())
+    for f in files:
+        ukuran = len(f.getvalue())
+        st.success(f"✅ Sudah masuk portal: {f.name} ({ukuran / 1_000_000:.1f} MB)")
+        tanda = (task_id, f.name, ukuran)
+        if tanda not in tercatat:
+            tercatat.add(tanda)
+            print(f"[UNGGAH] diterima {waktu_lokal():%H:%M:%S} WIB tugas={task_id} siswa={student_id} byte={ukuran}", flush=True)
+    st.caption("Berkas belum terkirim ke Tutor sebelum tombol Kirim ditekan.")
+
+
 def upload_lampiran_ke_drive(file_bytes, file_name, mime_type):
     """Unggah lampiran ke Google Drive melalui Apps Script. Gagal sementara dicoba ulang otomatis (maks 3 kali)."""
     ukuran = len(file_bytes or b"")
@@ -499,7 +543,7 @@ def upload_lampiran_ke_drive(file_bytes, file_name, mime_type):
             if jeda[percobaan - 1]:
                 time.sleep(jeda[percobaan - 1])
             try:
-                return _unggah_sekali(file_bytes, file_name, mime_type)
+                return _unggah_bergiliran(file_bytes, file_name, mime_type)
             except _UnggahSementara as exc:
                 pesan = str(exc)
                 if percobaan == 3:
@@ -3054,9 +3098,12 @@ def simpan_lampiran_jawaban(task_id, student_id, uploaded_files, oleh_tutor=Fals
     rows = []
     hasil = []
     urls_terunggah = []
+    status_kirim = st.empty()
     try:
-        for data, nama, mime in siap:
+        for nomor, (data, nama, mime) in enumerate(siap, 1):
+            status_kirim.info(f"📤 Mengirim berkas {nomor} dari {len(siap)}: {nama}")
             url = upload_lampiran_ke_drive(data, nama, mime)
+            print(f"[UNGGAH] terkirim {waktu_lokal():%H:%M:%S} WIB tugas={task_id} siswa={student_id} berkas={nomor}/{len(siap)}", flush=True)
             urls_terunggah.append(url)
             rows.append([
                 "LMP-" + uuid.uuid4().hex[:10].upper(), task_id, student_id,
@@ -3066,6 +3113,7 @@ def simpan_lampiran_jawaban(task_id, student_id, uploaded_files, oleh_tutor=Fals
         if rows:
             ws.append_rows(rows, value_input_option="RAW")
             _baca_values_cache.clear()
+        status_kirim.success(f"✅ {len(rows)} berkas tersimpan.")
         return hasil
     except Exception as exc:
         # File Drive tidak dihapus; URL dicatat agar dapat direkonsiliasi tanpa upload ulang buta.
@@ -9214,6 +9262,7 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                         accept_multiple_files=True,
                         key=f"lampiran_online_{task_id}"
                     ) or []
+                    tampilkan_status_foto(file_jawaban, task_id, siswa_id)
                     if file_jawaban:
                         st.caption(f"{len(file_jawaban)} foto dipilih. Foto dikecilkan otomatis saat dikirim; maksimal 40 MB total.")
                 else:
@@ -9357,6 +9406,7 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
                     accept_multiple_files=True,
                     key=f"lampiran_offline_{task_id}"
                 )
+                tampilkan_status_foto(file_jawaban_offline, task_id, siswa_id)
                 if file_jawaban_offline:
                     st.caption("Foto dikecilkan otomatis. Video/audio maksimal 10 MB per file. Pastikan video/audio dapat diputar dan suaranya jelas.")
                 _flag_kirim_ofl = f"_mengirim_ofl_{task_id}"
@@ -9412,7 +9462,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "02-12-2026 · Flipbook kunci & pembahasan v31"
+VERSI_KODE = "02-12-2026 · Antrean unggah & status foto v32"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
