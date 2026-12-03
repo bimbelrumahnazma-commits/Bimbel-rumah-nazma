@@ -4730,6 +4730,32 @@ def tampilkan_kelola_bank_berkas(tutor, kategori=None):
     except (ValueError, TypeError):
         jumlah_template = 0
     st.caption(f"Template lembar jawaban: {jumlah_template} soal" if jumlah_template else "Template lembar jawaban: belum ada")
+    try:
+        bahan = _soal_paket([x.get("url") for x in _json_aman(r.get("Lampiran_JSON", ""), []) if isinstance(x, dict)])
+        kunci_ada = ambil_kunci_paket(bahan)
+        st.caption("Kunci jawaban: ada" if kunci_ada else "Kunci jawaban: belum ada")
+        if kunci_ada:
+            tampilkan_flipbook_kunci(kunci_ada, f"koleksi_{id_berkas}")
+        ver = st.session_state.get(f"kp_ver_{id_berkas}", 0)
+        file_kp = st.file_uploader("🔑 Tambah / ganti kunci paket (PDF/JPG):", type=["pdf", "jpg", "jpeg", "png", "webp"],
+                                   accept_multiple_files=True, key=f"kp_file_{id_berkas}_{ver}")
+        if st.button("💾 Simpan kunci ke paket", key=f"kp_simpan_{id_berkas}", disabled=not file_kp):
+            lamp = [{"url": upload_lampiran_ke_drive(f.getvalue(), f.name, f.type or "application/octet-stream"),
+                     "nama": f.name, "mime": f.type or ""} for f in file_kp]
+            if simpan_kunci_paket(bahan, st.session_state.get("tutor_id", ""), lamp):
+                st.session_state[f"kp_ver_{id_berkas}"] = ver + 1
+                st.session_state["_bbs_notice"] = "✅ Kunci tersimpan di paket."
+                st.rerun()
+            else:
+                st.error("Kunci tidak tersimpan.")
+        if kunci_ada and st.button("🗑️ Hapus kunci paket", key=f"kp_hapus_{id_berkas}"):
+            if simpan_kunci_paket(bahan, st.session_state.get("tutor_id", ""), [], hapus=True):
+                st.session_state["_bbs_notice"] = "Kunci paket dihapus."
+                st.rerun()
+    except Exception as exc:
+        if exc.__class__.__name__ in ("RerunException", "StopException"):
+            raise
+        st.error(f"Kunci paket belum bisa diproses: {exc}")
     mapel_sekarang = str(r.get("Mapel", "")).strip()
     opsi_mapel = list(MAPEL_OPTIONS)
     if mapel_sekarang and mapel_sekarang not in opsi_mapel:
@@ -5013,6 +5039,17 @@ def pilih_berkas_dari_bank(k, tutor):
     st.caption(f"{len(peta)} berkas cocok.")
     placeholder = "— Pilih berkas —"
 
+    try:
+        kunci_per_paket = peta_kunci_paket()
+    except Exception:
+        kunci_per_paket = None
+
+    def _tanda_kunci(b):
+        if kunci_per_paket is None:
+            return "Kunci ?"
+        urls = [x.get("url") for x in _json_aman(b.get("Lampiran_JSON", ""), []) if isinstance(x, dict)]
+        return "Kunci " + ("✅" if kunci_per_paket.get(_sidik_soal(_soal_paket(urls))) else "❌")
+
     def _label(id_berkas):
         if id_berkas == placeholder:
             return placeholder
@@ -5021,7 +5058,8 @@ def pilih_berkas_dari_bank(k, tutor):
         tgl = str(b.get("Diperbarui_Pada", "") or b.get("Dibuat_Pada", ""))[:10]
         bagian = [
             str(b.get("Mapel", "")), str(b.get("Kelas_Jenjang", "")), str(b.get("Judul", "")),
-            str(b.get("Jenis_File", "") or ""), ring.split(" · ")[0] if ring else "tanpa template", tgl,
+            str(b.get("Jenis_File", "") or ""),
+            f"Soal ✅ · {_tanda_kunci(b)} · Konfigurasi {'✅' if ring else '❌'}", tgl,
         ]
         return " · ".join(x for x in bagian if x)
 
@@ -7804,28 +7842,49 @@ def _sidik_soal(t):
     return hashlib.sha256("|".join(bahan).encode("utf-8")).hexdigest()[:24] if bahan else ""
 
 
-def ambil_kunci_paket(t, tutor_id):
-    sidik = _sidik_soal(t)
-    if not sidik:
-        return []
-    ws = _sheet_v2("DB_Kunci_Paket", KUNCI_PAKET_HEADERS)
-    cocok = [r for r in baca_records_aman(ws)
-             if str(r.get("Sidik_Soal", "")).strip() == sidik
-             and str(r.get("Pemilik_Tutor", "")).strip() == str(tutor_id).strip()]
-    if not cocok:
-        return []
-    return [x for x in _json_aman(cocok[-1].get("Lampiran_JSON", ""), []) if isinstance(x, dict) and x.get("url")]
+def _soal_paket(urls):
+    return {"File_Offline": "|".join(f"x::{u}" for u in urls if u)}
 
 
-def simpan_kunci_paket(t, tutor_id, lampiran):
-    """Catat berkas untuk paket soal ini; baris terbaru yang dipakai."""
-    sidik = _sidik_soal(t)
-    if not sidik or not lampiran:
-        return
+def peta_kunci_paket():
+    """Sidik paket -> kunci terbaru. Daftar kosong berarti kunci paket sudah dihapus."""
     ws = _sheet_v2("DB_Kunci_Paket", KUNCI_PAKET_HEADERS)
-    tulis_baris_di_bawah(ws, [sidik, json.dumps(lampiran, ensure_ascii=False), str(tutor_id).strip(),
+    peta = {}
+    for r in baca_records_aman(ws):
+        peta[str(r.get("Sidik_Soal", "")).strip()] = [
+            x for x in _json_aman(r.get("Lampiran_JSON", ""), []) if isinstance(x, dict) and x.get("url")]
+    return peta
+
+
+def ambil_kunci_paket(t):
+    """Kunci milik paket soal; ikut terbagi kepada tutor yang bisa memakai paketnya."""
+    sidik = _sidik_soal(t)
+    return peta_kunci_paket().get(sidik, []) if sidik else []
+
+
+def boleh_ubah_kunci_paket(t):
+    """Hanya pemilik paket di Bank Berkas yang boleh mengganti/menghapus. Soal di luar bank: bebas."""
+    sidik = _sidik_soal(t)
+    ws = _sheet_v2("DB_Bank_Berkas_Soal", BANK_BERKAS_HEADERS)
+    pemilik = {
+        str(r.get("Pemilik_Tutor", "")).strip()
+        for r in baca_records_aman(ws)
+        if _sidik_soal(_soal_paket([x.get("url") for x in _json_aman(r.get("Lampiran_JSON", ""), [])
+                                    if isinstance(x, dict)])) == sidik
+    }
+    return not pemilik or str(st.session_state.get("tutor_nama", "")).strip() in pemilik
+
+
+def simpan_kunci_paket(t, tutor_id, lampiran, hapus=False):
+    """Catat (atau hapus) kunci paket. False bila tidak berhak atau tidak ada yang disimpan."""
+    sidik = _sidik_soal(t)
+    if not sidik or not (lampiran or hapus) or not boleh_ubah_kunci_paket(t):
+        return False
+    ws = _sheet_v2("DB_Kunci_Paket", KUNCI_PAKET_HEADERS)
+    tulis_baris_di_bawah(ws, [sidik, json.dumps([] if hapus else lampiran, ensure_ascii=False), str(tutor_id).strip(),
                               waktu_lokal().strftime("%Y-%m-%d %H:%M:%S")], "RAW")
     _baca_values_cache.clear()
+    return True
 
 
 def panel_kunci_berkas(t, tutor_id, kunci):
@@ -7845,7 +7904,7 @@ def panel_kunci_berkas(t, tutor_id, kunci):
         tampilkan_flipbook_kunci(ada, f"tutor_{k}")
     else:
         try:
-            dari_paket = ambil_kunci_paket(t, tutor_id)
+            dari_paket = ambil_kunci_paket(t)
         except Exception:
             st.caption("Berkas tersimpan untuk paket ini belum bisa diperiksa.")
         if dari_paket:
@@ -9470,7 +9529,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "02-12-2026 · Kunci jawaban di formulir tugas v33"
+VERSI_KODE = "02-12-2026 · Paket soal + kunci + konfigurasi v34"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -10714,6 +10773,21 @@ elif peran == "🔒 Pengajar / Tutor":
                         ) or []
                         st.caption("Boleh dikosongkan. Hanya terlihat oleh Tutor saat mengoreksi; "
                                    "bisa dibagikan ke anak nanti. Diunggah saat 'Tambahkan ke daftar tugas' ditekan.")
+                        kunci_paket, hapus_kunci_paket = [], False
+                        if sumber_tugas in (SUMBER_BERKAS, SUMBER_DRIVE) and source_ready:
+                            bahan_paket = _soal_paket([f.get("url") for f in berkas_files]
+                                                      if sumber_tugas == SUMBER_BERKAS else link_list_sumber)
+                            try:
+                                kunci_paket = ambil_kunci_paket(bahan_paket)
+                                if kunci_paket:
+                                    st.success("🔑 Paket ini sudah punya kunci, ikut otomatis. Unggah di atas hanya bila ingin mengganti.")
+                                    tampilkan_flipbook_kunci(kunci_paket, f"form_{k}")
+                                    if boleh_ubah_kunci_paket(bahan_paket):
+                                        hapus_kunci_paket = st.checkbox("🗑️ Hapus kunci dari paket ini", key=f"hapus_kp_{k}")
+                                    else:
+                                        st.caption("Paket milik tutor lain: file pengganti hanya berlaku untuk tugas ini.")
+                            except Exception:
+                                st.warning("Kunci paket belum bisa dibaca. Tekan 🔄 Muat ulang data sebelum menambahkan tugas.")
 
                         tampilkan_pilih_siswa_tambahan(selected_siswa, siswa_aktif, dalam_expander=False)
 
@@ -11053,6 +11127,29 @@ elif peran == "🔒 Pengajar / Tutor":
                                 except Exception as exc:
                                     st.error(f"Kunci jawaban gagal diunggah, tugas belum masuk draft. Coba lagi: {exc}")
                                     st.stop()
+                                bahan_paket = _soal_paket([f.get("url") for f in files] or link_list)
+                                if hapus_kunci_paket or kunci_berkas:
+                                    try:
+                                        tersimpan_paket = simpan_kunci_paket(
+                                            bahan_paket, st.session_state.get("tutor_id", ""), kunci_berkas,
+                                            hapus=hapus_kunci_paket and not kunci_berkas)
+                                    except Exception:
+                                        tersimpan_paket = False
+                                    if not tersimpan_paket and _sidik_soal(bahan_paket):
+                                        st.session_state["_nazma_notice_tambahan"] = (
+                                            "Kunci paket tidak diubah (bukan pemilik atau gagal menyimpan). "
+                                            "Perubahan hanya berlaku untuk tugas ini.")
+                                if not kunci_berkas and not hapus_kunci_paket:
+                                    kunci_berkas = list(kunci_paket)
+                                _paket = hasil_berkas.get("berkas") if sumber_tugas == SUMBER_BERKAS else None
+                                if (_paket and not hasil_berkas.get("template") and soal_dipilih
+                                        and mode_pengerjaan == TASK_MODE_ONLINE
+                                        and str(_paket.get("Pemilik_Tutor", "")).strip()
+                                        == str(st.session_state.get("tutor_nama", "")).strip()):
+                                    try:
+                                        perbarui_template_berkas(_paket, soal_dipilih, st.session_state.get("tutor_nama", ""))
+                                    except Exception:
+                                        st.session_state["_nazma_bank_berkas_notice"] = "⚠️ Konfigurasi belum tersimpan ke paket."
                                 st.session_state[draft_key].append({
                                     "Kunci_Berkas": kunci_berkas,
                                     "Mapel": mapel_tugas, "Judul": judul_tugas.strip(),
@@ -11283,12 +11380,6 @@ elif peran == "🔒 Pengajar / Tutor":
                                         now_txt = waktu_lokal().strftime("%Y-%m-%d %H:%M:%S")
                                         baris_baru = []
                                         for item, file_info in hasil_kirim:
-                                            if item.get("Kunci_Berkas"):
-                                                try:
-                                                    simpan_kunci_paket({"File_Offline": file_info},
-                                                                       st.session_state.get("tutor_id", ""), item["Kunci_Berkas"])
-                                                except Exception:
-                                                    pass  # hanya untuk pemakaian ulang; kunci tetap menempel di tugas
                                             baris_baru.append([
                                                 "TGS-" + uuid.uuid4().hex[:10].upper(), now_txt, selected_siswa,
                                                 item["Mapel"], item["Judul"], item["Jenis"], item["Sumber"], item["Instruksi"],
