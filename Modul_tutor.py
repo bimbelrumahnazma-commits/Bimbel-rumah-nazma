@@ -8382,6 +8382,14 @@ def daftar_mapel_tugas(t):
     return [satu] if satu else []
 
 
+def sisipkan_kunci_berkas(data, lampiran):
+    """Tempelkan kunci & pembahasan pada metadata tugas baru; bawaan tersembunyi dari anak."""
+    if lampiran:
+        data[0][TASK_META_KEY]["kunci_lampiran"] = lampiran
+        data[0][TASK_META_KEY]["tampil_berkas"] = False
+    return data
+
+
 def buka_soal_dan_mode(nilai_json, jenis_tugas=""):
     """Baca metadata mode dan tetap kompatibel dengan Soal_JSON versi lama."""
     try:
@@ -9462,7 +9470,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "02-12-2026 · Antrean unggah & status foto v32"
+VERSI_KODE = "02-12-2026 · Kunci jawaban di formulir tugas v33"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -10699,6 +10707,14 @@ elif peran == "🔒 Pengajar / Tutor":
                             st.session_state.pop(f"_autosave_files_{k}", None)
 
                         # Langkah 3 alur tutor: setelah sumber materi dipilih, tanya apakah dibagikan ke siswa lain.
+                        file_kunci_baru = st.file_uploader(
+                            "🔑 Kunci jawaban & pembahasan (opsional, PDF/JPG):",
+                            type=["pdf", "jpg", "jpeg", "png", "webp"], accept_multiple_files=True,
+                            key=f"kunci_up_{k}"
+                        ) or []
+                        st.caption("Boleh dikosongkan. Hanya terlihat oleh Tutor saat mengoreksi; "
+                                   "bisa dibagikan ke anak nanti. Diunggah saat 'Tambahkan ke daftar tugas' ditekan.")
+
                         tampilkan_pilih_siswa_tambahan(selected_siswa, siswa_aktif, dalam_expander=False)
 
                         # Mode pengerjaan dipilih terpisah dari format sumber materi.
@@ -11027,7 +11043,18 @@ elif peran == "🔒 Pengajar / Tutor":
                                     files = list(berkas_files)
                                 else:
                                     files = []
+                                try:
+                                    with st.spinner("Menyimpan kunci jawaban..." if file_kunci_baru else "Menyiapkan..."):
+                                        kunci_berkas = [
+                                            {"url": upload_lampiran_ke_drive(f.getvalue(), f.name, f.type or "application/octet-stream"),
+                                             "nama": f.name, "mime": f.type or ""}
+                                            for f in file_kunci_baru
+                                        ]
+                                except Exception as exc:
+                                    st.error(f"Kunci jawaban gagal diunggah, tugas belum masuk draft. Coba lagi: {exc}")
+                                    st.stop()
                                 st.session_state[draft_key].append({
+                                    "Kunci_Berkas": kunci_berkas,
                                     "Mapel": mapel_tugas, "Judul": judul_tugas.strip(),
                                     # Kategori PR disimpan di Jenis_Tugas: "PR Online" / "PR Offline"
                                     "Jenis": f"PR {jenis_tugas}" if untuk_pr else jenis_tugas,
@@ -11256,15 +11283,21 @@ elif peran == "🔒 Pengajar / Tutor":
                                         now_txt = waktu_lokal().strftime("%Y-%m-%d %H:%M:%S")
                                         baris_baru = []
                                         for item, file_info in hasil_kirim:
+                                            if item.get("Kunci_Berkas"):
+                                                try:
+                                                    simpan_kunci_paket({"File_Offline": file_info},
+                                                                       st.session_state.get("tutor_id", ""), item["Kunci_Berkas"])
+                                                except Exception:
+                                                    pass  # hanya untuk pemakaian ulang; kunci tetap menempel di tugas
                                             baris_baru.append([
                                                 "TGS-" + uuid.uuid4().hex[:10].upper(), now_txt, selected_siswa,
                                                 item["Mapel"], item["Judul"], item["Jenis"], item["Sumber"], item["Instruksi"],
                                                 file_info, item["Timer"], item["Tenggat"],
-                                                json.dumps(bungkus_soal_dengan_mode(
+                                                json.dumps(sisipkan_kunci_berkas(bungkus_soal_dengan_mode(
                                                     item["Soal"], item.get("Mode_Pengerjaan", TASK_MODE_UPLOAD),
                                                     item.get("Daftar_Mapel", [item.get("Mapel", "")]),
                                                     item.get("Unggah_Oleh") or None
-                                                ), ensure_ascii=False),
+                                                ), item.get("Kunci_Berkas")), ensure_ascii=False),
                                                 "Diberikan", st.session_state.tutor_nama,
                                                 item.get("Mode_Pengerjaan", TASK_MODE_UPLOAD),
                                                 get_siswa_id_by_nama(selected_siswa),
@@ -11610,7 +11643,8 @@ elif peran == "🔒 Pengajar / Tutor":
                         tampilkan_soal_tugas_untuk_tutor(
                             info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {}), expanded=True
                         )
-                        with st.expander("📖 Kunci & pembahasan (PDF/JPG)", expanded=False):
+                        with st.expander("📖 Kunci & pembahasan (PDF/JPG)", expanded=bool(baca_kunci_lampiran(
+                                info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {})))):
                             panel_kunci_berkas(
                                 info_tgs.get(str(item.get("ID_Tugas", "")).strip(), {}),
                                 st.session_state.get("tutor_id", ""), "periksa")
