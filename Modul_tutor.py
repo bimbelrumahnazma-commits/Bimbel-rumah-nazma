@@ -3284,6 +3284,239 @@ def _gambar_dengan_tanda(gambar, tanda):
     return salin
 
 
+def editor_tanda_foto(id_tugas, id_siswa, item, kunci):
+    """Tempel ✅/❌/❓ pada satu foto jawaban; hasil disimpan sebagai foto baru, asli tetap utuh."""
+    kunci = f"{kunci}_{item.get('ID_Lampiran') or hashlib.md5(str(item.get('URL_Drive', '')).encode()).hexdigest()[:10]}"
+    tanda = st.session_state.setdefault(f"_tanda_{kunci}", [])
+    jenis = st.radio("Tanda:", ["✅", "❌", "❓"], key=f"tnd_jenis_{kunci}", horizontal=True)
+    try:
+        asli = _unduh_gambar_drive(item.get("URL_Drive", ""))
+    except Exception as exc:
+        st.error(f"Foto belum bisa dimuat untuk ditandai ({exc.__class__.__name__}). "
+                 "Tandai di Galeri HP lalu unggah lewat 'Koreksi foto'.")
+        return
+    pratinjau = _gambar_dengan_tanda(asli, tanda)
+    if _komponen_klik is not None:
+        st.caption("Ketuk bagian foto yang ingin ditandai.")
+        try:
+            klik = _komponen_klik(pratinjau, use_column_width="always", key=f"tnd_klik_{kunci}_{len(tanda)}")
+        except TypeError:
+            klik = _komponen_klik(pratinjau, width=340, key=f"tnd_klik_{kunci}_{len(tanda)}")
+        if klik and klik.get("width"):
+            titik = (round(klik["x"] * 100 / klik["width"], 1), round(klik["y"] * 100 / klik["height"], 1))
+            if st.session_state.get(f"_klik_terakhir_{kunci}") != (len(tanda), titik):
+                tanda.append((jenis, titik[0], titik[1]))
+                st.session_state[f"_klik_terakhir_{kunci}"] = (len(tanda), titik)
+                st.rerun()
+    else:
+        st.image(pratinjau, use_container_width=True)
+        st.caption("Mode penggeser (komponen ketuk belum terpasang).")
+        xp = st.slider("Posisi mendatar (%)", 0, 100, 50, key=f"tnd_x_{kunci}")
+        yp = st.slider("Posisi tegak (%)", 0, 100, 50, key=f"tnd_y_{kunci}")
+        if st.button("➕ Tempel tanda di posisi ini", key=f"tnd_tempel_{kunci}"):
+            tanda.append((jenis, xp, yp))
+            st.rerun()
+    if st.button("↩️ Batalkan tanda terakhir", key=f"tnd_undo_{kunci}", disabled=not tanda):
+        tanda.pop()
+        st.rerun()
+    if st.button("💾 Simpan tanda & kirim ke siswa", key=f"tnd_simpan_{kunci}", disabled=not tanda, type="primary"):
+        try:
+            import io
+            buf = io.BytesIO()
+            pratinjau.save(buf, format="JPEG", quality=88)
+            nama_asli = str(item.get("Nama_File", "foto")).rsplit(".", 1)[0]
+            simpan_lampiran_jawaban(
+                id_tugas, id_siswa,
+                [_BerkasMemori(f"koreksi_{nama_asli}.jpg", "image/jpeg", buf.getvalue())],
+                oleh_tutor=True, status=STATUS_LAMPIRAN_KOREKSI)
+            st.session_state[f"_tanda_{kunci}"] = []
+            st.success("Foto bertanda terkirim ke siswa. Foto asli tetap tersimpan.")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Gagal menyimpan foto bertanda: {exc}")
+
+
+# ---------- koreksi kelompok ----------
+def kelompok_tugas_tutor(daftar_tugas, tutor_id):
+    """Tugas yang sama (judul, mapel, tanggal kirim) untuk dua anak atau lebih."""
+    grup = {}
+    for t in daftar_tugas:
+        if (not tugas_milik_tutor(t, tutor_id) or adalah_materi(t)
+                or "batal" in str(t.get("Status_Tugas", "")).lower()):
+            continue
+        kunci = (str(t.get("Tanggal", ""))[:10], str(t.get("Mapel", "")).strip(), str(t.get("Judul_Tugas", "")).strip())
+        grup.setdefault(kunci, []).append(t)
+    return {k: v for k, v in sorted(grup.items(), reverse=True) if len(v) > 1}
+
+
+def terbitkan_nilai_kelompok(jawaban, nilai, catatan, nilai_sementara, ws_jawaban):
+    """Terbitkan satu nilai untuk pasangan tugas+siswa. False bila nilainya sudah ada."""
+    id_tugas, id_siswa = str(jawaban.get("ID_Tugas", "")).strip(), str(jawaban.get("ID_Siswa", "")).strip()
+    if not id_tugas or not id_siswa:
+        raise ValueError("ID tugas atau siswa kosong.")
+    if any(kunci_nilai_penugasan(r) == (id_tugas, id_siswa) for r in baca_nilai_tugas_terpadu(refresh=True)):
+        return False
+    nilai_aman = max(1, min(100, int(round(float(nilai)))))
+    get_nilai_tugas_worksheet().append_row([
+        "NIL-" + uuid.uuid4().hex[:10].upper(), id_tugas, id_siswa,
+        str(st.session_state.get("tutor_id", "")).strip(), nilai_aman, 100, str(catatan or ""),
+        waktu_lokal().strftime("%Y-%m-%d %H:%M:%S")], value_input_option="RAW")
+    _baca_values_cache.clear()
+    catat_persetujuan_nilai(jawaban.get("ID_Jawaban"), id_tugas, id_siswa, nilai_sementara,
+                            nilai_aman, st.session_state.get("tutor_nama", ""), catatan)
+    pembaruan = [{"range": f"F{r['_baris']}", "values": [["Sudah Dinilai"]]}
+                 for r in baca_records_aman(ws_jawaban, refresh=True)
+                 if str(r.get("ID_Penugasan", "")).strip() == id_tugas and str(r.get("ID_Siswa", "")).strip() == id_siswa]
+    if pembaruan:
+        ws_jawaban.batch_update(pembaruan, value_input_option="RAW")
+    return True
+
+
+def _objektif_ringkas(daftar, jawaban, hasil):
+    if not hasil.get("rincian"):
+        return
+    def teks(v):
+        if isinstance(v, (list, dict)):
+            v = json.dumps(v, ensure_ascii=False)
+        return str(v if v not in (None, "") else "-")
+    baris = []
+    for r in hasil["rincian"]:
+        soal = daftar[r["nomor"] - 1]
+        baris.append({"No": r["nomor"], "Jawaban": teks(jawaban.get(str(r["nomor"]), "")),
+                      "Kunci": teks(soal.get("Kunci", soal.get("Kunci_Jawaban", ""))),
+                      "Hasil": "✅" if r["poin"] >= 0.999 else ("🟡" if r["poin"] > 0 else "❌")})
+    st.markdown("**Soal objektif**")
+    st.dataframe(pd.DataFrame(baris), use_container_width=True, hide_index=True)
+
+
+def _galeri_koreksi(id_tugas, id_siswa):
+    """Foto jawaban berjajar tiga; tombol pena di bawah foto membuka editor tepat di bawah barisnya."""
+    lampiran = baca_lampiran_jawaban(id_tugas, id_siswa)
+    foto = [x for x in lampiran if jenis_dari_mime(x.get("Mime_Type", ""), x.get("Nama_File", "")) == "img"]
+    lain = [x for x in lampiran if x not in foto]
+    if not lampiran:
+        st.caption("Tidak ada foto/berkas jawaban.")
+        return
+    st.markdown("**Jawaban upload**")
+    aktif_key = f"_pena_{id_tugas}_{id_siswa}"
+    for awal in range(0, len(foto), 3):
+        baris = foto[awal:awal + 3]
+        with st.container(key=f"kg_grid_{id_tugas}_{id_siswa}_{awal}"):
+            for n, (kol, lamp) in enumerate(zip(st.columns(3), baris), awal):
+                with kol:
+                    st.image(img_url(lamp.get("URL_Drive", "")), use_container_width=True)
+                    if st.button(f"✏️ {n + 1}", key=f"pena_{id_tugas}_{id_siswa}_{n}", use_container_width=True):
+                        st.session_state[aktif_key] = None if st.session_state.get(aktif_key) == n else n
+                        st.rerun()
+        aktif = st.session_state.get(aktif_key)
+        if aktif is not None and awal <= aktif < awal + len(baris):
+            st.caption(f"Menandai foto {aktif + 1}. Tekan ✏️ {aktif + 1} lagi untuk menutup.")
+            editor_tanda_foto(id_tugas, id_siswa, foto[aktif], f"grup_{id_tugas}_{id_siswa}")
+    for lamp in lain:
+        st.link_button(f"📄 Buka {lamp.get('Nama_File', 'berkas')}", lamp.get("URL_Drive", ""), use_container_width=True)
+    tandaan = baca_lampiran_jawaban(id_tugas, id_siswa, jenis="tutor")
+    if tandaan:
+        st.caption(f"{len(tandaan)} berkas koreksi/bahan sudah dikirim ke anak ini.")
+
+
+def tampilkan_koreksi_kelompok(tutor_id, ws_jawaban, jawaban_records):
+    st.markdown("""<style>
+    [class*="st-key-kg_grid"] [data-testid="stHorizontalBlock"]{flex-direction:row!important;flex-wrap:nowrap!important;gap:.4rem}
+    [class*="st-key-kg_grid"] [data-testid="stColumn"]{min-width:0!important;width:33%!important;flex:1 1 0!important}
+    </style>""", unsafe_allow_html=True)
+    grup = kelompok_tugas_tutor(get_student_tasks(), tutor_id)
+    if not grup:
+        st.info("Belum ada tugas yang dikirim ke dua anak atau lebih.")
+        return
+    peta = {f"{k[0]} · {k[1]} · {k[2]} ({len(v)} anak)": v for k, v in grup.items()}
+    tugas_grup = peta[st.selectbox("Pilih kelompok tugas:", list(peta), key="kg_pilih")]
+    jwb = {(str(x.get("ID_Tugas", "")).strip(), str(x.get("ID_Siswa", "")).strip()): x for x in jawaban_records}
+    nilai = {kunci_nilai_penugasan(r): r for r in baca_nilai_tugas_terpadu()}
+    anak = []
+    for t in sorted(tugas_grup, key=lambda x: str(x.get("Nama_Siswa", "")).casefold()):
+        idt = str(t.get("ID_Tugas", "")).strip()
+        ids = str(t.get("ID_Siswa", "")).strip() or str(get_siswa_id_by_nama(t.get("Nama_Siswa", "")) or "")
+        j, n = jwb.get((idt, ids)), nilai.get((idt, ids))
+        if n:
+            status = f"✅ Sudah dinilai: {n.get('Nilai')}"
+        elif j and "menunggu" in str(j.get("Status", "")).casefold():
+            status = "🟠 Belum dinilai"
+        else:
+            status = "⚪ Belum mengirim"
+        daftar, _ = buka_soal_dan_mode(t.get("Soal_JSON", ""), t.get("Jenis_Tugas", ""))
+        anak.append((t, idt, ids, j, n, status, daftar))
+    if baca_kunci_lampiran(tugas_grup[0]):
+        tampilkan_flipbook_kunci(baca_kunci_lampiran(tugas_grup[0]), "kg_kunci")
+
+    cara = st.radio("Tampilan:", ["Per anak", "Essay per nomor"], horizontal=True, key="kg_cara")
+    if cara == "Essay per nomor":
+        daftar = anak[0][6]
+        nomor_essay = hitung_nilai_objektif(daftar, {}).get("soal_manual", []) if daftar else []
+        if not nomor_essay:
+            st.info("Tugas ini tidak punya soal essay ketikan.")
+            return
+        no = st.selectbox("Soal nomor:", nomor_essay, key="kg_nomor")
+        _, isi = pisah_wacana(daftar[no - 1].get("Teks_Soal", ""))
+        st.markdown(f"**Soal {no}:** {rapikan_rumus(isi) or '(lihat lampiran soal)'}")
+        kunci = daftar[no - 1].get("Kunci", daftar[no - 1].get("Kunci_Jawaban", ""))
+        if kunci:
+            st.caption(f"🔑 {kunci}")
+        for t, idt, ids, j, n, status, _d in anak:
+            st.markdown(f"**👤 {t.get('Nama_Siswa')}** · {status}")
+            isian = (j or {}).get("Jawaban", {}).get(str(no), "")
+            st.text(str(isian) if str(isian).strip() else "(kosong)")
+        st.caption("Nilai dan komentar diisi di tampilan Per anak.")
+        return
+
+    for t, idt, ids, j, n, status, daftar in anak:
+        st.markdown("---")
+        st.markdown(f"#### 👤 {t.get('Nama_Siswa')} · {status}")
+        if not (j or n) or not st.checkbox("Buka koreksi", key=f"kg_buka_{idt}"):
+            continue
+        jawaban = (j or {}).get("Jawaban", {})
+        hasil = hitung_nilai_sementara(daftar, jawaban) if daftar else {"soal_manual": [], "rincian": []}
+        objektif = hitung_nilai_objektif(daftar, jawaban) if daftar else {"rincian": [], "skor_objektif": None}
+        _objektif_ringkas(daftar, jawaban, objektif)
+        manual = hasil.get("soal_manual", [])
+        skor_manual = {}
+        for no in manual:
+            _, isi = pisah_wacana(daftar[no - 1].get("Teks_Soal", ""))
+            st.markdown(f"**Essay {no}** · bobot {daftar[no - 1].get('Bobot', 1)}")
+            if isi:
+                st.caption(rapikan_rumus(isi))
+            st.text(str(jawaban.get(str(no), "") or "(kosong)"))
+            if not n:
+                skor_manual[no] = st.number_input(f"Skor soal {no} (0–100)", 0, 100, 0, key=f"kg_skor_{idt}_{no}")
+        if not daftar and jawaban.get("0"):
+            st.caption(str(jawaban.get("0")))
+        _galeri_koreksi(idt, ids)
+        if n:
+            st.info(f"Nilai sudah terbit: {n.get('Nilai')}. Komentar: {n.get('Umpan_Balik') or '-'}")
+            continue
+        if "menunggu" not in str(j.get("Status", "")).casefold():
+            st.caption("Jawaban belum dikirim, jadi belum bisa dinilai.")
+            continue
+        saran = hitung_nilai_akhir_berbobot(daftar, hasil, skor_manual) if daftar else None
+        if saran is None:
+            saran = objektif.get("skor_objektif") if not manual else None
+        if saran is not None:
+            saran = max(1, min(100, int(round(saran))))
+            st.caption(f"Saran nilai dari bobot: {saran}. Boleh diubah.")
+        akhir = st.number_input("Nilai (1–100):", 1, 100, value=saran, key=f"kg_nilai_{idt}_{saran}")
+        catatan = st.text_area("💬 Komentar:", key=f"kg_kom_{idt}")
+        cek = st.checkbox("Sudah saya periksa", key=f"kg_cek_{idt}")
+        if st.button("💾 Simpan nilai anak ini", key=f"kg_simpan_{idt}", disabled=not (cek and akhir), type="primary"):
+            try:
+                if not tugas_milik_tutor(t, tutor_id):
+                    st.error("Hanya tutor pemberi tugas yang dapat menilai.")
+                elif terbitkan_nilai_kelompok(j, akhir, catatan, hasil.get("nilai_sementara"), ws_jawaban):
+                    st.rerun()
+                else:
+                    st.info("Nilai untuk anak ini sudah ada.")
+            except Exception as exc:
+                st.error(f"Nilai belum tersimpan sempurna: {exc}. Muat ulang data lalu periksa statusnya.")
+
+
 def tampilkan_koreksi_tutor(id_tugas, id_siswa):
     """Panel tutor: (1) unggah foto yang sudah ditandai / kunci / pembahasan untuk siswa,
     (2) tandai foto jawaban siswa langsung dengan ✅/❌."""
@@ -3317,55 +3550,7 @@ def tampilkan_koreksi_tutor(id_tugas, id_siswa):
         else:
             peta = {f"{i + 1}. {x.get('Nama_File', 'foto')}": x for i, x in enumerate(foto)}
             pilih = st.selectbox("Pilih foto:", list(peta), key=f"tnd_foto_{kunci}")
-            item = peta[pilih]
-            kunci_tanda = f"_tanda_{kunci}_{item.get('ID_Lampiran', pilih)}"
-            tanda = st.session_state.setdefault(kunci_tanda, [])
-            jenis = st.radio("Tanda:", ["❌", "✅", "❓"], key=f"tnd_jenis_{kunci}", horizontal=True)
-            try:
-                asli = _unduh_gambar_drive(item.get("URL_Drive", ""))
-            except Exception as exc:
-                asli = None
-                st.error(f"Foto belum bisa dimuat untuk ditandai ({exc.__class__.__name__}). "
-                         "Gunakan cara 1 (unggah foto yang sudah ditandai).")
-            if asli is not None:
-                pratinjau = _gambar_dengan_tanda(asli, tanda)
-                if _komponen_klik is not None:
-                    st.caption("Ketuk bagian foto yang ingin ditandai.")
-                    lebar = 640
-                    klik = _komponen_klik(pratinjau, width=lebar, key=f"tnd_klik_{kunci}_{len(tanda)}")
-                    if klik and klik.get("width"):
-                        titik = (round(klik["x"] * 100 / klik["width"], 1), round(klik["y"] * 100 / klik["height"], 1))
-                        if st.session_state.get(f"_klik_terakhir_{kunci}") != (len(tanda), titik):
-                            tanda.append((jenis, titik[0], titik[1]))
-                            st.session_state[f"_klik_terakhir_{kunci}"] = (len(tanda), titik)
-                            st.rerun()
-                else:
-                    st.image(pratinjau, use_container_width=True)
-                    st.caption("Mode penggeser (komponen ketuk belum terpasang).")
-                    xp = st.slider("Posisi mendatar (%)", 0, 100, 50, key=f"tnd_x_{kunci}")
-                    yp = st.slider("Posisi tegak (%)", 0, 100, 50, key=f"tnd_y_{kunci}")
-                    if st.button("➕ Tempel tanda di posisi ini", key=f"tnd_tempel_{kunci}"):
-                        tanda.append((jenis, xp, yp))
-                        st.rerun()
-                c1, c2 = st.columns(2)
-                if c1.button("↩️ Batalkan tanda terakhir", key=f"tnd_undo_{kunci}", disabled=not tanda):
-                    tanda.pop()
-                    st.rerun()
-                if c2.button("💾 Simpan & kirim foto bertanda", key=f"tnd_simpan_{kunci}", disabled=not tanda, type="primary"):
-                    try:
-                        import io
-                        buf = io.BytesIO()
-                        pratinjau.save(buf, format="JPEG", quality=88)
-                        nama_asli = str(item.get("Nama_File", "foto")).rsplit(".", 1)[0]
-                        simpan_lampiran_jawaban(
-                            id_tugas, id_siswa,
-                            [_BerkasMemori(f"koreksi_{nama_asli}.jpg", "image/jpeg", buf.getvalue())],
-                            oleh_tutor=True, status=STATUS_LAMPIRAN_KOREKSI)
-                        st.session_state[kunci_tanda] = []
-                        st.success("Foto bertanda terkirim ke siswa. Foto asli tetap tersimpan.")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Gagal menyimpan foto bertanda: {exc}")
+            editor_tanda_foto(id_tugas, id_siswa, peta[pilih], kunci)
 
         sudah = baca_lampiran_jawaban(id_tugas, id_siswa, refresh=True, jenis="tutor")
         if sudah:
@@ -7928,7 +8113,7 @@ def panel_kunci_berkas(t, tutor_id, kunci):
     penerima = st.multiselect("Terapkan untuk siswa:", list(serupa), default=[id_tugas],
                               format_func=lambda i: str(serupa[i].get("Nama_Siswa", i)), key=f"kb_siswa_{k}")
     tampil = st.radio("Tampilkan ke anak?", ["Jangan tampilkan", "Tampilkan setelah mengumpulkan"],
-                      index=1 if ada and baca_tampil_berkas(t) else 0, key=f"kb_tampil_{k}")
+                      index=1 if (baca_tampil_berkas(t) if ada else adalah_pr(t)) else 0, key=f"kb_tampil_{k}")
     sumber = berkas or ada or dari_paket
     if st.button("💾 Simpan", key=f"kb_simpan_{k}", disabled=not (sumber and penerima)):
         try:
@@ -8441,11 +8626,11 @@ def daftar_mapel_tugas(t):
     return [satu] if satu else []
 
 
-def sisipkan_kunci_berkas(data, lampiran):
-    """Tempelkan kunci & pembahasan pada metadata tugas baru; bawaan tersembunyi dari anak."""
+def sisipkan_kunci_berkas(data, lampiran, pr=False):
+    """Tempelkan kunci & pembahasan pada metadata tugas baru; tugas sesi tersembunyi, PR terlihat setelah dikirim."""
     if lampiran:
         data[0][TASK_META_KEY]["kunci_lampiran"] = lampiran
-        data[0][TASK_META_KEY]["tampil_berkas"] = False
+        data[0][TASK_META_KEY]["tampil_berkas"] = bool(pr)
     return data
 
 
@@ -8477,19 +8662,21 @@ TINGKAT_TAMPIL = {"bs": "Benar/salah saja", "kunci": "Benar/salah + kunci", "kp"
 
 
 def baca_tingkat_tampil(t):
-    """Tingkat yang boleh dilihat siswa: bs | kunci | kp. Nilai lama True dianggap kp."""
+    """Tingkat yang boleh dilihat siswa SETELAH mengirim: bs | kunci | kp. Nilai lama True dianggap kp.
+    PR tanpa pilihan khusus otomatis kp; tugas sesi tanpa pilihan khusus bs."""
+    bawaan = "kp" if adalah_pr(t or {}) else "bs"
     try:
         data = json.loads(str((t or {}).get("Soal_JSON", "") or "[]"))
     except (ValueError, TypeError):
-        return "bs"
+        return bawaan
     if isinstance(data, list) and data and isinstance(data[0], dict) and TASK_META_KEY in data[0]:
         meta = data[0].get(TASK_META_KEY, {})
         v = meta.get("tampil_kunci") if isinstance(meta, dict) else None
         if v is True:
             return "kp"
-        if v in ("kunci", "kp"):
+        if v in ("bs", "kunci", "kp"):
             return v
-    return "bs"
+    return bawaan
 
 
 def baca_tampil_kunci(t):
@@ -8519,10 +8706,7 @@ def set_tampil_kunci(ws, id_tugas, tingkat):
             else:
                 meta = {"mode": TASK_MODE_ONLINE}
                 daftar.insert(0, {TASK_META_KEY: meta})
-            if tingkat == "bs":
-                meta.pop("tampil_kunci", None)
-            else:
-                meta["tampil_kunci"] = tingkat
+            meta["tampil_kunci"] = tingkat  # "bs" disimpan agar PR bisa disembunyikan
             daftar[0] = {TASK_META_KEY: meta}
             teks = json.dumps(daftar, ensure_ascii=False)
             if len(teks) > BATAS_SEL_SHEETS + 4000:
@@ -9031,6 +9215,18 @@ def _kartu_depan_html(t, kode, label, mapel_txt, judul, ikon, tenggat):
     )
 
 
+def tampilkan_kunci_pr_terkirim(t, daftar_soal):
+    """PR upload/offline yang sudah dikirim: kunci spreadsheet dan/atau berkas."""
+    if not adalah_pr(t):
+        return
+    try:
+        if daftar_soal and str(t.get("Sumber", "") or "").strip() == SUMBER_BANK and baca_tingkat_tampil(t) != "bs":
+            _tampilkan_kunci_semua(daftar_soal, baca_tingkat_tampil(t))
+        tampilkan_kunci_lampiran_siswa(t)
+    except Exception:
+        st.caption("Kunci belum bisa dimuat. Tekan 🔄 Muat ulang data.")
+
+
 def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_aktif_page=None):
     """Satu kartu tugas/PR untuk siswa. Setiap tugas menyimpan jawabannya sendiri
     (tidak saling menimpa), dan terkunci setelah dikirim."""
@@ -9428,6 +9624,7 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
             if terkunci:
                 st.info("Hasil pekerjaan sudah diunggah Tutor. " + (
                     "Tutor akan memeriksanya." if kode == "dikirim" else "Sudah dinilai oleh Tutor."))
+                tampilkan_kunci_pr_terkirim(t, daftar_soal)
                 tampilkan_bahan_tutor_siswa(task_id, siswa_id)
             elif gerbang_sesi_tugas(t, task_id, siswa_id, sesi_aktif_page, expander_state_key):
                 st.info("Tugas ini dikerjakan di kertas. Setelah selesai, Tutor yang akan mengunggah foto hasil pekerjaan dan memasukkan nilai.")
@@ -9442,6 +9639,7 @@ def tampilkan_kartu_tugas(t, jawaban_siswa, status_by_task, nilai_ids, sesi_akti
             elif terkunci:
                 st.info("Sudah ditandai selesai. Tutor akan memeriksa hasilnya." if kode == "dikirim"
                         else "Sudah dinilai oleh Tutor.")
+                tampilkan_kunci_pr_terkirim(t, daftar_soal)
                 tampilkan_bahan_tutor_siswa(task_id, siswa_id)
             elif mode_pengerjaan == TASK_MODE_OFFLINE and not gerbang_sesi_tugas(
                     t, task_id, siswa_id, sesi_aktif_page, expander_state_key):
@@ -9529,7 +9727,7 @@ st.markdown("""
     </p>
 </div>
 """, unsafe_allow_html=True)
-VERSI_KODE = "02-12-2026 · Paket soal + kunci + konfigurasi v34"
+VERSI_KODE = "05-12-2026 · Koreksi kelompok + kunci PR v35"
 st.caption(f"Versi kode: {VERSI_KODE}")
 
 peran = st.selectbox(
@@ -10771,8 +10969,8 @@ elif peran == "🔒 Pengajar / Tutor":
                             type=["pdf", "jpg", "jpeg", "png", "webp"], accept_multiple_files=True,
                             key=f"kunci_up_{k}"
                         ) or []
-                        st.caption("Boleh dikosongkan. Hanya terlihat oleh Tutor saat mengoreksi; "
-                                   "bisa dibagikan ke anak nanti. Diunggah saat 'Tambahkan ke daftar tugas' ditekan.")
+                        st.caption("Boleh dikosongkan. Terlihat oleh Tutor saat mengoreksi; "
+                                   "tugas sesi tidak dibagikan, sedangkan PR otomatis terlihat setelah anak mengirim. Diunggah saat 'Tambahkan ke daftar tugas' ditekan.")
                         kunci_paket, hapus_kunci_paket = [], False
                         if sumber_tugas in (SUMBER_BERKAS, SUMBER_DRIVE) and source_ready:
                             bahan_paket = _soal_paket([f.get("url") for f in berkas_files]
@@ -11388,7 +11586,7 @@ elif peran == "🔒 Pengajar / Tutor":
                                                     item["Soal"], item.get("Mode_Pengerjaan", TASK_MODE_UPLOAD),
                                                     item.get("Daftar_Mapel", [item.get("Mapel", "")]),
                                                     item.get("Unggah_Oleh") or None
-                                                ), item.get("Kunci_Berkas")), ensure_ascii=False),
+                                                ), item.get("Kunci_Berkas"), adalah_pr({"Jenis_Tugas": item["Jenis"]})), ensure_ascii=False),
                                                 "Diberikan", st.session_state.tutor_nama,
                                                 item.get("Mode_Pengerjaan", TASK_MODE_UPLOAD),
                                                 get_siswa_id_by_nama(selected_siswa),
@@ -11680,6 +11878,13 @@ elif peran == "🔒 Pengajar / Tutor":
                         st.session_state.get("tutor_id", ""), st.session_state.get("tutor_nama", ""),
                         get_student_tasks(), jawaban_records
                     )
+                    if st.session_state.get("_periksa_terpilih"):
+                        st.session_state["cara_koreksi"] = "Satu per satu"
+                    if st.radio("Cara koreksi:", ["Satu per satu", "👥 Kelompok"], horizontal=True,
+                                key="cara_koreksi") == "👥 Kelompok":
+                        tampilkan_koreksi_kelompok(str(st.session_state.get("tutor_id", "")).strip(),
+                                                   get_answers_worksheet(), jawaban_records)
+                        st.stop()
                     st.subheader("Jawaban yang menunggu pemeriksaan")
                     tutor_id_login = str(st.session_state.get("tutor_id", "")).strip()
                     daftar_tugas_review = get_student_tasks()
